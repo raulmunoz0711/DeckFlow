@@ -141,6 +141,357 @@ A future 30-day pilot should measure paid assessments, gross revenue, employee m
 | December 4 | Final proposal and revised CPSC 491 recommendation based on evidence |
 | December 7 | Readiness review and rehearsal |
 
+## Github Issues
+
+## DF-01 — Improve Automatic Card Identification Accuracy
+**GitHub Issue:** #8
+
+### Why
+DeckFlow sometimes identifies the wrong Pokémon card or printing, resulting in incorrect card information and market prices. Improving identification accuracy will help Game Citi TCG obtain more reliable assessment reports.
+
+### What to Do
+Improve the existing identification process to match Pokémon cards using their name, set, and collector number.
+
+- Improve matching using available card details.
+- Return possible matches when identification is uncertain.
+- Allow users to confirm or correct the identified card.
+- Ensure the confirmed card information is used in the assessment report.
+
+### Acceptance Criteria
+- [ ] Given a clear image of a supported Pokémon card, when identification runs, the correct card appears among the suggested matches.
+- [ ] Given two cards with the same name but different sets, when identification runs, the system distinguishes them using available card details.
+- [ ] Given multiple possible matches, when the results appear, the user can select the correct card.
+- [ ] Given a confirmed card, when the report is generated, the correct name, set, and collector number are displayed.
+- [ ] Given no reliable match, when identification fails, the application displays an uncertainty message rather than an incorrect confirmed result.
+
+### Test
+1. Prepare 10 supported Pokémon cards from different sets.
+2. Include at least two cards with the same name but different printings.
+3. Upload each card and record the identification results.
+4. Verify that the correct card appears among the suggested matches.
+5. Test manual selection and an unsupported card.
+6. Record the number of successful identifications.
+
+### Blocked By
+DF-02 (#9) — Crop and orient the card before analysis.
+
+### Assignee
+TBD
+
+---
+
+## DF-02 — Crop and Orient the Card Before Analysis
+**GitHub Issue:** #9
+
+### Why
+DeckFlow sometimes processes card images that are incorrectly cropped or rotated. These errors can interfere with card identification and condition grading.
+
+### What to Do
+Improve image preprocessing to detect card boundaries, remove unnecessary background, and correct card orientation.
+
+- Detect the card's boundaries.
+- Remove unnecessary background.
+- Correct the card's orientation.
+- Preserve all four corners and edges.
+- Request another image when the card cannot be detected.
+
+### Acceptance Criteria
+- [ ] Given an image with background surrounding the card, when processed, the application crops the image to the card boundaries.
+- [ ] Given a rotated card image, when processed, the application corrects its orientation.
+- [ ] Given a card with four visible corners, when cropped, all four corners remain visible.
+- [ ] Given an image where the card cannot be detected, when processing runs, the application requests another image.
+- [ ] Given the same input image twice, when processed, the resulting crop and orientation are consistent.
+
+### Test
+1. Upload a correctly oriented card image.
+2. Upload the same card rotated 90 degrees.
+3. Upload an image containing additional background.
+4. Upload an image where part of the card is missing.
+5. Compare the processed images and verify that the card is correctly cropped and oriented.
+
+### Blocked By
+None.
+
+### Assignee
+TBD
+
+---
+
+## DF-03 — Calibrate the Experimental Condition Grade
+**GitHub Issue:** #10
+
+### Why
+Previous DeckFlow tests showed that visibly damaged cards sometimes received better condition estimates than cleaner cards. This reduces the reliability of the grading results for Game Citi TCG.
+
+### What to Do
+Improve the existing grading calculation so visible defects negatively affect the condition estimate.
+
+- Evaluate available centering, corner, edge, and surface information.
+- Adjust the grading calculation to account for detected defects.
+- Ensure significant damage negatively affects the condition estimate.
+- Make repeated assessments of the same images consistent.
+- Display uncertainty when image quality prevents reliable evaluation.
+
+### Acceptance Criteria
+- [ ] Given a clean card and a visibly damaged card photographed under comparable conditions, when graded, the damaged card receives a worse condition estimate.
+- [ ] Given identical input images, when graded repeatedly, the application produces consistent results.
+- [ ] Given detected defects, when grading completes, the report identifies the relevant condition concerns.
+- [ ] Given insufficient image quality, when grading runs, the application displays uncertainty rather than a confident estimate.
+- [ ] Given a completed assessment, when the grade appears, it is labeled as experimental and unofficial.
+
+### Test
+1. Prepare one clean card and one visibly damaged card.
+2. Photograph both under the same lighting conditions.
+3. Run each card through DeckFlow five times.
+4. Record and compare the condition estimates.
+5. Verify that the damaged card receives the worse assessment.
+6. Confirm that repeated evaluations produce consistent results.
+
+### Blocked By
+DF-02 (#9) — Crop and orient the card before analysis.
+
+### Assignee
+TBD
+
+---
+
+## DF-04 — Show a Rough Graded Value When Raw Pricing Exists
+**GitHub Issue:** #11
+
+### Why
+Game Citi TCG needs to understand whether professional grading could potentially increase a card's market value. DeckFlow should provide a rough graded-value estimate while clearly distinguishing it from verified market prices.
+
+### What to Do
+Use the existing pricing and grading information to display an estimated graded value when sufficient information is available.
+
+- Use the confirmed card printing.
+- Calculate a rough graded-value estimate using the existing estimation logic.
+- Display the estimated value separately from raw pricing.
+- Clearly label the result as an estimate.
+- Handle missing pricing information.
+
+### Acceptance Criteria
+- [ ] Given a confirmed card with valid raw pricing and required estimation inputs, when the report loads, a rough graded-value estimate is displayed.
+- [ ] Given an estimated graded value, when displayed, the application clearly labels it as an estimate.
+- [ ] Given missing required pricing information, when the report loads, the application displays "Estimate unavailable."
+- [ ] Given both raw and estimated graded values, when displayed, the two values are clearly distinguishable.
+- [ ] Given an unconfirmed card identity, when the report loads, no card-specific graded-value estimate is displayed.
+
+### Test
+1. Select a supported Pokémon card with available raw pricing.
+2. Generate its assessment report.
+3. Verify that the rough graded-value estimate appears.
+4. Confirm that the estimate is clearly labeled.
+5. Test a card with missing pricing information.
+6. Verify that the application displays an unavailable message instead of an unsupported value.
+
+### Blocked By
+- DF-03 (#10) — Calibrate the experimental condition grade.
+- DF-05 (#12) — Return the correct raw market price and variant.
+
+### Assignee
+TBD
+
+---
+
+## DF-05 — Return the Correct Raw Market Price and Variant
+**GitHub Issue:** #12
+
+### Why
+DeckFlow sometimes returns incorrect or missing market prices, including prices associated with the wrong card printing. Accurate raw pricing is important for Game Citi TCG when evaluating a card's potential value.
+
+### What to Do
+Improve the existing pricing lookup so it retrieves market information using the confirmed card's catalog identifier and available variant information.
+
+- Retrieve pricing using the confirmed card's catalog identifier.
+- Match the correct card printing and variant.
+- Display the pricing source and currency.
+- Prevent unrelated card prices from appearing.
+- Handle unavailable pricing information.
+
+### Acceptance Criteria
+- [ ] Given a confirmed Pokémon card, when pricing is requested, the application uses the correct catalog identifier.
+- [ ] Given multiple variants of the same card, when a variant is selected, the corresponding price is displayed.
+- [ ] Given available pricing information, when displayed, the report includes the price source and currency.
+- [ ] Given unavailable pricing information, when requested, the application displays "Market price unavailable."
+- [ ] Given a user changes the confirmed card, when pricing refreshes, the previous card's price is removed.
+
+### Test
+1. Select three supported Pokémon cards with available market prices.
+2. Record their catalog identifiers.
+3. Compare DeckFlow's displayed prices with the corresponding source records.
+4. Switch between different cards and variants.
+5. Verify that prices update correctly.
+6. Test a card without available pricing information.
+
+### Blocked By
+DF-01 (#8) — Improve automatic card identification accuracy.
+
+### Assignee
+TBD
+
+---
+
+## DF-06 — Keep the Phone QR Upload Session Available
+**GitHub Issue:** #13
+
+### Why
+DeckFlow allows users to upload card photographs from their phones through a QR-code session. If the session becomes unavailable during an assessment, users may need to restart the upload process.
+
+### What to Do
+Improve the existing QR upload functionality so active sessions remain available during an assessment.
+
+- Maintain the active upload session.
+- Allow front and back images to be uploaded.
+- Associate uploaded images with the correct session.
+- Display an understandable message when a session expires.
+- Allow the user to create a new session.
+
+### Acceptance Criteria
+- [ ] Given an active QR session, when the QR code is scanned, the phone opens the correct upload page.
+- [ ] Given an active session, when front and back images are uploaded, both images appear in the correct assessment.
+- [ ] Given a user temporarily switches away from the phone browser, when they return within the valid session period, the upload page remains usable.
+- [ ] Given an expired session, when an upload is attempted, the application displays a session-expiration message.
+- [ ] Given an expired session, when the user requests another QR code, a new upload session is created.
+
+### Test
+1. Start DeckFlow on a computer.
+2. Generate a QR code.
+3. Scan the code using a phone.
+4. Upload front and back card images.
+5. Temporarily leave the phone browser and return.
+6. Verify that the active session remains usable.
+7. Test session expiration and renewal.
+
+### Blocked By
+None.
+
+### Assignee
+TBD
+
+---
+
+## DF-07 — Start the Catalog Automatically on a Clean Computer
+**GitHub Issue:** #14
+
+### Why
+DeckFlow uses a local Pokémon card catalog for identification. A fresh installation may fail if the catalog has not been initialized. Automating this process will make the application easier to deploy and demonstrate.
+
+### What to Do
+Update the application startup process to check whether the local catalog exists and initialize it when necessary.
+
+- Check whether valid catalog data exists.
+- Initialize the catalog automatically when required.
+- Reuse existing valid catalog data.
+- Report catalog initialization failures.
+- Document the startup procedure.
+
+### Acceptance Criteria
+- [ ] Given a clean installation without catalog data, when DeckFlow starts, the catalog initializes automatically.
+- [ ] Given an existing valid catalog, when DeckFlow restarts, the application reuses the available data.
+- [ ] Given a catalog initialization failure, when startup runs, the application reports the error.
+- [ ] Given successful initialization, when a supported card is searched, its catalog record can be retrieved.
+- [ ] Given the documented startup instructions, when followed on a clean supported computer, the application starts without requiring manual catalog initialization.
+
+### Test
+1. Prepare a clean Docker environment.
+2. Remove previously generated local catalog data.
+3. Start DeckFlow using the documented startup command.
+4. Verify that the catalog initializes automatically.
+5. Restart the application.
+6. Confirm that existing catalog data is reused.
+7. Simulate a catalog initialization failure and verify the error message.
+
+### Blocked By
+None.
+
+### Assignee
+TBD
+
+---
+
+## DF-08 — Prevent Stale Containers and Browser Assets From Hiding Updates
+**GitHub Issue:** #15
+
+### Why
+During development, DeckFlow sometimes displayed outdated application behavior because of Docker caching or stale browser assets. This can create confusion during testing and demonstrations.
+
+### What to Do
+Improve the build and deployment workflow so updated application code appears after rebuilding.
+
+- Review Docker build and startup configuration.
+- Ensure updated application files are included in new builds.
+- Prevent stale frontend assets from hiding changes.
+- Document the correct rebuild procedure.
+- Verify the application runs the expected version.
+
+### Acceptance Criteria
+- [ ] Given a frontend code change, when the application is rebuilt and refreshed, the updated interface appears.
+- [ ] Given a backend code change, when the application is rebuilt, the updated behavior is available.
+- [ ] Given an outdated container, when the documented rebuild procedure runs, the latest application version starts.
+- [ ] Given a clean computer, when the documented deployment instructions are followed, the expected application version loads.
+- [ ] Given a build failure, when startup is attempted, the failure is reported rather than silently displaying an outdated application.
+
+### Test
+1. Make a small visible frontend change.
+2. Rebuild the Docker application.
+3. Refresh the browser and verify the change appears.
+4. Make a small backend change.
+5. Rebuild and verify the updated backend behavior.
+6. Repeat the process in a clean Docker environment.
+
+### Blocked By
+None.
+
+### Assignee
+TBD
+
+---
+
+## DF-09 — Keep One Clear Grading Workflow in the Interface
+**GitHub Issue:** #16
+
+### Why
+Game Citi TCG needs a simple and consistent process for evaluating Pokémon cards. Multiple grading paths or confusing interface elements can make DeckFlow difficult to use.
+
+### What to Do
+Organize the existing interface around one primary assessment workflow:
+
+**Upload Images → Identify Card → Confirm Printing → Analyze Condition → Display Pricing → Generate Report**
+
+- Remove or clearly separate duplicate grading actions.
+- Guide users through each step.
+- Display errors and uncertainty messages.
+- Present identification, condition, and pricing information together.
+- Allow users to begin another assessment.
+
+### Acceptance Criteria
+- [ ] Given the DeckFlow home screen, when a user begins an assessment, one clear primary grading action is available.
+- [ ] Given valid front and back images, when uploaded, the user can proceed to card identification.
+- [ ] Given identification candidates, when displayed, the user can confirm the correct printing.
+- [ ] Given a confirmed card, when analysis completes, the report displays available condition and pricing information.
+- [ ] Given a processing error, when it occurs, the interface displays an understandable message.
+- [ ] Given a completed report, when the user starts another assessment, the previous card's results do not carry over.
+
+### Test
+1. Open DeckFlow in a fresh browser session.
+2. Begin a new card assessment.
+3. Upload front and back images.
+4. Confirm the identified card.
+5. Generate the assessment report.
+6. Verify that available grading and pricing information appears.
+7. Start another assessment and verify that previous results are cleared.
+8. Repeat with invalid images to verify error handling.
+
+### Blocked By
+- DF-01 (#8) — Improve automatic card identification accuracy.
+- DF-03 (#10) — Calibrate the experimental condition grade.
+- DF-05 (#12) — Return the correct raw market price and variant.
+- DF-06 (#13) — Keep the phone QR upload session available, if phone capture is used.
+
+### Assignee
+TBD
+
 ### Team ownership
 
 - **Raul Munoz, Team Lead:** schedule, integration, Docker demo readiness, and final merge to `main`.

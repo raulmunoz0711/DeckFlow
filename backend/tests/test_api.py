@@ -25,8 +25,8 @@ def card_image(color: tuple[int, int, int] = (80, 120, 180)) -> bytes:
     return encoded.tobytes()
 
 
-def damaged_card_image() -> bytes:
-    image = cv2.imdecode(np.frombuffer(card_image((70, 105, 165)), np.uint8), cv2.IMREAD_COLOR)
+def damaged_card_image(color=(70, 105, 165)) -> bytes:
+    image = cv2.imdecode(np.frombuffer(card_image(color), np.uint8), cv2.IMREAD_COLOR)
     # Simulated exposed paper/whitening, clipped corners, and diagonal creases.
     cv2.line(image, (0, 90), (0, 730), (245, 245, 245), 24)
     cv2.line(image, (599, 180), (599, 760), (245, 245, 245), 20)
@@ -63,12 +63,14 @@ def test_valid_assessment_and_history() -> None:
 
 
 def test_damaged_card_scores_below_clean_card() -> None:
-    clean = {"front": ("front.jpg", card_image(), "image/jpeg"), "back": ("back.jpg", card_image(), "image/jpeg")}
-    damaged = {"front": ("front.jpg", damaged_card_image(), "image/jpeg"), "back": ("back.jpg", damaged_card_image(), "image/jpeg")}
+    clean = {"front": ("front.jpg", card_image(), "image/jpeg"), "back": ("back.jpg", card_image((130, 80, 50)), "image/jpeg")}
+    damaged = {"front": ("front.jpg", damaged_card_image(), "image/jpeg"), "back": ("back.jpg", damaged_card_image((130, 80, 50)), "image/jpeg")}
     clean_result = client.post("/api/assessments", files=clean, data={"card_id": "pikachu-160"}).json()
     damaged_result = client.post("/api/assessments", files=damaged, data={"card_id": "pikachu-160"}).json()
     assert damaged_result["estimated_grade"] <= clean_result["estimated_grade"] - 2.0
-    assert any(item["severity"] in {"medium", "high"} for item in damaged_result["defects"])
+    surface = next(item for item in damaged_result["defects"] if item["category"] == "Surface")
+    assert surface["severity"] in {"medium", "high"}
+    assert "not verified damage" in surface["result"]
 
 
 def test_rejects_invalid_content_type() -> None:
@@ -77,7 +79,7 @@ def test_rejects_invalid_content_type() -> None:
 
 
 def test_rejects_unsupported_card() -> None:
-    files = {"front": ("front.jpg", card_image(), "image/jpeg"), "back": ("back.jpg", card_image(), "image/jpeg")}
+    files = {"front": ("front.jpg", card_image(), "image/jpeg"), "back": ("back.jpg", card_image((130, 80, 50)), "image/jpeg")}
     assert client.post("/api/assessments", files=files, data={"card_id": "missing"}).status_code == 400
 
 
@@ -88,8 +90,18 @@ def test_rejects_non_image_bytes() -> None:
 
 
 def _scan(**data):
-    files = {"front": ("front.jpg", card_image(), "image/jpeg"), "back": ("back.jpg", card_image(), "image/jpeg")}
+    files = {"front": ("front.jpg", card_image(), "image/jpeg"), "back": ("back.jpg", card_image((130, 80, 50)), "image/jpeg")}
     return client.post("/api/assessments", files=files, data={"card_id": "charizard-ex-223", **data})
+
+
+def test_rejects_duplicate_card_photos():
+    photo = card_image()
+    result = client.post("/api/assessments", files={
+        "front": ("front.jpg", photo, "image/jpeg"),
+        "back": ("back.jpg", photo, "image/jpeg"),
+    })
+    assert result.status_code == 422
+    assert "different photos" in result.json()["detail"]
 
 
 def test_no_api_key_explains_itself_and_skips_ocr(monkeypatch) -> None:

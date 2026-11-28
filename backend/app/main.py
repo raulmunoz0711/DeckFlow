@@ -17,7 +17,7 @@ import httpx
 import qrcode
 
 from app.catalog import count as catalog_count
-from app.grading import analyze_card, crop_preview, rotate_image_bytes
+from app.grading import analyze_crops, crop_preview, encode_preview, _decode, _extract_card, rotate_image_bytes
 from app.identification import OCR_NO_MATCH, identify_card_candidates
 from app.pricing import get_prices
 
@@ -106,6 +106,8 @@ class Assessment(BaseModel):
     estimated_grade: float
     grade_range: str
     confidence: float
+    scores: dict[str, int]
+    centering_ratios: dict[str, float]
     condition: str
     centering: str
     defects: list[Defect]
@@ -250,9 +252,11 @@ async def upload_mobile_photos(
         raise HTTPException(status_code=404, detail="This phone-upload session expired or does not exist.")
     front_data = await read_image(front, "front")
     back_data = await read_image(back, "back")
+    if front_data == back_data:
+        raise HTTPException(status_code=422, detail="Use different photos for the front and back.")
     try:
         front_preview, _ = crop_preview(front_data)
-        back_preview, _ = crop_preview(back_data)
+        back_preview, _ = crop_preview(back_data, back=True)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     session.update({"front": front_data, "front_type": front.content_type, "back": back_data, "back_type": back.content_type, "front_preview": front_preview, "back_preview": back_preview, "upload_count": int(session.get("upload_count", 0)) + 1})
@@ -278,11 +282,12 @@ async def candidate_price(selection: CandidatePriceRequest) -> dict:
 async def crop_card(
     image: Annotated[UploadFile, File(description="Photo containing one trading card")],
     rotation: Annotated[int, Form()] = 0,
+    side: Annotated[str, Form()] = "front",
 ) -> CropResult:
     data = await read_image(image, "card")
     try:
         data = rotate_image_bytes(data, rotation)
-        preview, found = crop_preview(data)
+        preview, found = crop_preview(data, back=side.lower() == "back", auto_orient=rotation % 4 == 0)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return CropResult(preview=preview, boundary_detected=found)
@@ -297,6 +302,8 @@ async def create_assessment(
     set_hint: Annotated[str, Form()] = "",
     front_rotation: Annotated[int, Form()] = 0,
     back_rotation: Annotated[int, Form()] = 0,
+    front_manual: Annotated[bool, Form()] = False,
+    back_manual: Annotated[bool, Form()] = False,
 ) -> Assessment:
     started = time.perf_counter()
     front_bytes = await read_image(front, "front")
@@ -311,9 +318,18 @@ async def create_assessment(
 
     digest = hashlib.sha256(front_bytes + back_bytes).hexdigest()
     try:
-        vision = analyze_card(front_bytes, back_bytes)
-        front_preview, front_found = crop_preview(front_bytes)
-        back_preview, back_found = crop_preview(back_bytes)
+        front_image = _decode(front_bytes)
+        back_image = _decode(back_bytes)
+        if front_bytes == back_bytes:
+            raise HTTPException(status_code=422, detail="Use different photos for the front and back.")
+        def confirmed_crop(image, manual, rotation, is_back=False):
+            if manual:
+                if image.shape[:2] != (840, 600):
+                    raise ValueError("Manual crop must be 600 × 840 pixels.")
+                return image, True
+            return _extract_card(image, back=is_back, auto_orient=rotation % 4 == 0)
+        front_crop, front_found = confirmed_crop(front_image, front_manual, front_rotation)
+        back_crop, back_found = confirmed_crop(back_image, back_manual, back_rotation, True)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not front_found or not back_found:
@@ -322,6 +338,9 @@ async def create_assessment(
             status_code=422,
             detail=f"DeckFlow could not isolate the full {missing} card boundary. Lay the card flat on a plain dark surface, keep every edge visible, and scan again.",
         )
+    vision = analyze_crops(front_crop, back_crop, front_found, back_found)
+    front_preview = encode_preview(front_crop)
+    back_preview = encode_preview(back_crop)
     grade = vision.grade
     # DeckFlow integrated identity resolution. Preserve the printed collector
     # number in user input; catalog denominators can differ from printed ones.
@@ -367,6 +386,12 @@ async def create_assessment(
         score = (100 if requested_set and requested_set == candidate_set else 0)
         score += 40 if requested_num and requested_num == number else 15 if requested_num else 0
         ranked.append((score, item))
+    if not ranked and requested_name and requested_num:
+        from app.catalog import live_candidates
+        live = await live_candidates(card_hint, set_hint)
+        ranked = [(100, item) for item in live]
+        if ranked:
+            identification_mode = "Live TCGdex catalog match"
     ranked.sort(key=lambda t: -t[0])
     candidate_profiles = [item for _, item in ranked]
     # Number-only or name-only ambiguities require a deliberate selection.
@@ -399,11 +424,13 @@ async def create_assessment(
         estimated_grade=grade,
         grade_range=f"{low:g}-{high:g}",
         confidence=vision.confidence,
+        scores=vision.scores,
+        centering_ratios=vision.centering_ratios,
         condition=vision.condition,
         centering=vision.centering,
         defects=[Defect(**item) for item in vision.defects],
         recommendation=f"{vision.notes} Consider professional grading after a manual inspection.",
-        selling_window="Sell now — demo market trend is stable.",
+        selling_window="No verified market trend available.",
         pricing_source=pricing_source,
         identification_mode=identification_mode + "; grade calculated from uploaded image pixels",
         is_official_grade=False,

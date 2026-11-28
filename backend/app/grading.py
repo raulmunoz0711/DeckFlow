@@ -18,6 +18,8 @@ class GradeResult:
     defects: list[dict[str, str]]
     condition: str
     notes: str
+    scores: dict[str, int]
+    centering_ratios: dict[str, float]
 
 
 def _damage_metrics(card: np.ndarray) -> tuple[float, float, float]:
@@ -92,13 +94,17 @@ def _decode(data: bytes) -> np.ndarray:
     return image
 
 
-def crop_preview(data: bytes) -> tuple[str, bool]:
+def crop_preview(data: bytes, *, back: bool = False, auto_orient: bool = True) -> tuple[str, bool]:
     """Return a perspective-corrected card-only JPEG data URL."""
-    card, found = _extract_card(_decode(data))
+    card, found = _extract_card(_decode(data), back=back, auto_orient=auto_orient)
+    return encode_preview(card), found
+
+
+def encode_preview(card: np.ndarray) -> str:
     ok, encoded = cv2.imencode(".jpg", card, [cv2.IMWRITE_JPEG_QUALITY, 92])
     if not ok:
         raise ValueError("The cropped card preview could not be created.")
-    return "data:image/jpeg;base64," + base64.b64encode(encoded.tobytes()).decode("ascii"), found
+    return "data:image/jpeg;base64," + base64.b64encode(encoded.tobytes()).decode("ascii")
 
 
 def rotate_image_bytes(data: bytes, quarter_turns: int) -> bytes:
@@ -168,7 +174,7 @@ def _upright_by_ocr(image: np.ndarray) -> np.ndarray:
     return max(rotations, key=_ocr_orientation_score)
 
 
-def _extract_card(image: np.ndarray) -> tuple[np.ndarray, bool]:
+def _extract_card(image: np.ndarray, *, back: bool = False, auto_orient: bool = True) -> tuple[np.ndarray, bool]:
     height, width = image.shape[:2]
     scale = min(1.0, 1100 / max(height, width))
     work = cv2.resize(image, None, fx=scale, fy=scale) if scale < 1 else image.copy()
@@ -210,8 +216,7 @@ def _extract_card(image: np.ndarray) -> tuple[np.ndarray, bool]:
             source = np.roll(source, -1, axis=0)
         target = np.array([[0, 0], [599, 0], [599, 839], [0, 839]], dtype="float32")
         warped = cv2.warpPerspective(work, cv2.getPerspectiveTransform(source, target), (600, 840))
-        upside_down = cv2.rotate(warped, cv2.ROTATE_180)
-        return orient_card(warped), True
+        return (orient_card(warped, back=back) if auto_orient else warped), True
 
     # If edge detection is uncertain, use the same centered 2.5 x 3.5 region
     # displayed by the camera guide. This removes most of the room/person.
@@ -254,12 +259,18 @@ def _centering(card: np.ndarray) -> tuple[float, float, float]:
     return horizontal, vertical, deviation
 
 
-def _condition(grade: float) -> str:
+def _condition(grade: float, photo_quality: int = 100) -> str:
+    # DeckFlow descriptive labels, not official grading-company classifications.
+    if photo_quality < 30: return "Condition unverified"
+    if photo_quality < 50: return "Low confidence — retake recommended"
+    if grade >= 10: return "Gem Mint"
     if grade >= 9: return "Mint"
     if grade >= 8: return "Near Mint"
-    if grade >= 6: return "Excellent"
-    if grade >= 4: return "Lightly Played"
-    return "Moderately/Heavily Played"
+    if grade >= 7: return "Very Good"
+    if grade >= 6: return "Good"
+    if grade >= 4: return "Moderate Wear"
+    if grade >= 2: return "Heavy Wear"
+    return "Poor"
 
 
 # DECKFLOW_CLIP_CONDITION_V1 — pretrained, experimental; NOT PSA grading.
@@ -304,7 +315,11 @@ def _clip_back_condition(back):
 
 def analyze_card(front_data: bytes, back_data: bytes) -> GradeResult:
     front, front_found = _extract_card(_decode(front_data))
-    back, back_found = _extract_card(_decode(back_data))
+    back, back_found = _extract_card(_decode(back_data), back=True)
+    return analyze_crops(front, back, front_found, back_found)
+
+
+def analyze_crops(front: np.ndarray, back: np.ndarray, front_found: bool, back_found: bool) -> GradeResult:
     hf, vf, df = _centering(front)
     hb, vb, db = _centering(back)
 
@@ -327,10 +342,8 @@ def analyze_card(front_data: bytes, back_data: bytes) -> GradeResult:
     corner_penalty = min(2.0, corner_damage * 3.2)
     # Ordinary card artwork and holo patterns contain diagonal lines. A single
     # front/back photograph cannot reliably separate those from real scratches.
-    # Keep the signal in the report for manual review but do not subtract a grade.
-    # Treat lines in artwork as unverified. A strong diagonal anomaly visible
-    # on BOTH sides is stronger evidence than a single artwork feature. This
-    # remains an experimental heuristic, not professional scratch detection.
+    # A strong line signal on both sides can affect the provisional grade,
+    # but the signals are not spatially matched or verified scratches.
     correlated_lines = min(front_surface, back_surface)
     surface_penalty = min(0.8, glare * 3.0 + darkness * 1.0) + max(0.0, correlated_lines - 0.45) * 5.0
     focus_penalty = min(1.8, max(0.0, 110.0 - sharpness) / 65.0)
@@ -345,13 +358,16 @@ def analyze_card(front_data: bytes, back_data: bytes) -> GradeResult:
     centering_severity = "none" if (df + db) / 2 < 5 else "low" if (df + db) / 2 < 10 else "medium"
     edge_severity = "none" if whitening < .025 else "low" if whitening < .09 else "medium"
     corner_severity = "none" if corner_damage < .08 else "low" if corner_damage < .25 else "medium" if corner_damage < .5 else "high"
-    surface_severity = "none" if glare < .04 and darkness < .03 else "low" if glare < .10 else "medium"
+    surface_severity = (
+        "high" if surface_penalty >= 2 else "medium" if surface_penalty >= 1
+        else "low" if surface_penalty >= .25 else "none"
+    )
     focus_severity = "none" if sharpness >= 110 else "low" if sharpness >= 55 else "medium"
     defects = [
         {"category": "Centering", "result": f"Front {hf:.0f}/{100-hf:.0f} horizontal; back {hb:.0f}/{100-hb:.0f}", "severity": centering_severity},
         {"category": "Corners", "result": f"Possible corner damage score: {corner_damage * 100:.0f}%", "severity": corner_severity},
         {"category": "Edges", "result": f"Possible whitening score: {whitening * 100:.1f}%", "severity": edge_severity},
-        {"category": "Surface", "result": f"Artwork/line signal {surface_anomaly * 100:.0f}% (NOT verified damage); glare {glare * 100:.1f}%", "severity": surface_severity},
+        {"category": "Surface", "result": f"Provisional grade deduction: {surface_penalty:.2f} points from glare, darkness, and line signals present on both sides. Artwork/line signal {surface_anomaly * 100:.0f}%; glare {glare * 100:.1f}%. These signals are not verified damage.", "severity": surface_severity},
         {"category": "Photo quality", "result": f"Focus score {sharpness:.0f}", "severity": focus_severity},
     ]
     if clip_signal:
@@ -362,4 +378,10 @@ def analyze_card(front_data: bytes, back_data: bytes) -> GradeResult:
     # Confidence is only acquisition quality, not probability of PSA agreement.
     confidence = max(.25, min(.72, .30 + quality * .25 + .08 * int(front_found) + .08 * int(back_found)))
     note = "Card boundaries detected on both images." if front_found and back_found else "One or both card boundaries used a centered fallback crop; retake against a plain dark background for better accuracy."
-    return GradeResult(grade, round(confidence, 2), f"{hf:.0f}/{100-hf:.0f} front, {hb:.0f}/{100-hb:.0f} back", defects, _condition(grade), note)
+    scores = {
+        "Photo quality": round(quality * 100),
+        "Centering": round(max(0, 100 - db * 2)),
+        "Corners": round(100 * (1 - min(1, corner_damage))),
+        "Edges": round(100 * (1 - min(1, whitening))),
+    }
+    return GradeResult(grade, round(confidence, 2), f"{hf:.0f}/{100-hf:.0f} front, {hb:.0f}/{100-hb:.0f} back", defects, _condition(grade, scores["Photo quality"]), note, scores, {"front_lr": hf, "front_tb": vf, "back_lr": hb, "back_tb": vb})

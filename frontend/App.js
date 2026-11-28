@@ -2,6 +2,7 @@
 import { CameraView, useCameraPermissions } from "expo-camera";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useRef, useState } from "react";
+import { scoreStatus } from "./reportScores.mjs";
 import { ActivityIndicator, Image, ImageBackground, Modal, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
 const WEB_HOST = Platform.OS === "web" && typeof window !== "undefined" ? window.location.hostname : "localhost";
@@ -68,16 +69,183 @@ function Camera({ side, close, captured }) {
   </SafeAreaView></Modal>;
 }
 
-function Photo({ side, photo, sample, open, useSample, rotate }) {
-  return <View style={s.photo}><Text style={s.photoTitle}>{side}</Text><Image source={{ uri: photo?.previewUri || photo?.uri || sample }} style={[s.cardImage, !photo && side === "Back" && s.sampleBackUpright]} resizeMode="contain" /><Button onPress={open}>Scan {side.toLowerCase()}</Button>{photo ? <Button secondary onPress={rotate}>Rotate photo ↻</Button> : <Button secondary onPress={useSample}>Use demo image</Button>}<Text numberOfLines={2} style={s.small}>{photo?.scanning ? "Detecting and clipping card…" : photo?.boundaryDetected === false ? "Guide crop used—make sure only the card fills the outline" : photo?.name || "Demo image"}</Text></View>;
+function ManualCrop({ photo, close, save }) {
+  const [image, setImage] = useState(null);
+  const [zoom, setZoom] = useState(1);
+  const [x, setX] = useState(.5);
+  const [y, setY] = useState(.5);
+  const [turns, setTurns] = useState(0);
+  const [fineAngle, setFineAngle] = useState(0);
+  const [error, setError] = useState("");
+  const canvasRef = useRef(null);
+  useEffect(() => {
+    const img = new window.Image();
+    img.onload = () => setImage(img);
+    img.onerror = () => setError("Could not open original photo.");
+    img.src = photo.uri;
+    return () => { img.onload = null; img.onerror = null; };
+  }, [photo.uri]);
+  useEffect(() => {
+    if (!image || !canvasRef.current) return;
+    const rotated = document.createElement("canvas");
+    const angle = (turns * 90 + fineAngle) * Math.PI / 180;
+    const c = Math.abs(Math.cos(angle)), sn = Math.abs(Math.sin(angle));
+    rotated.width = Math.round(image.naturalWidth * c + image.naturalHeight * sn);
+    rotated.height = Math.round(image.naturalWidth * sn + image.naturalHeight * c);
+    const ctx = rotated.getContext("2d");
+    ctx.translate(rotated.width / 2, rotated.height / 2);
+    ctx.rotate(angle);
+    ctx.drawImage(image, -image.naturalWidth / 2, -image.naturalHeight / 2);
+    const w = Math.min(rotated.width, rotated.height * 5 / 7) / zoom;
+    const h = w * 7 / 5;
+    const canvas = canvasRef.current;
+    canvas.getContext("2d").drawImage(rotated, (rotated.width - w) * x, (rotated.height - h) * y, w, h, 0, 0, 600, 840);
+  }, [image, zoom, x, y, turns, fineAngle]);
+  const slider = (label, value, change, min, max, step) => <View style={{ marginVertical: 5 }}><Text>{label}: {Math.round(value * 100)}%</Text><input aria-label={label} type="range" min={min} max={max} step={step} value={value} onChange={e => change(Number(e.target.value))} /></View>;
+  return <Modal visible transparent={false} onRequestClose={close}><ScrollView contentContainerStyle={{ padding: 24, maxWidth: 600, width: "100%", alignSelf: "center" }}>
+    <Text style={s.blockTitle}>Adjust original card crop</Text><Text style={s.small}>Zoom out to recover missing edges. Move the crop and rotate until all four card corners fit tightly inside the preview.</Text>
+    <canvas ref={canvasRef} width={600} height={840} style={{ width: "100%", maxWidth: 300, height: "auto", alignSelf: "center", border: "2px solid #22d3ee" }} />
+    {slider("Zoom", zoom, setZoom, 1, 10, .05)}{slider("Horizontal position", x, setX, 0, 1, .01)}{slider("Vertical position", y, setY, 0, 1, .01)}
+    <View style={{ marginVertical: 8 }}><Text>Straighten: {fineAngle.toFixed(1)}°</Text><input aria-label="Fine rotation" type="range" min={-15} max={15} step={0.1} value={fineAngle} onChange={e => setFineAngle(Number(e.target.value))} /><Button secondary onPress={() => setFineAngle(0)}>Reset angle</Button></View>
+    <Button secondary onPress={() => { setTurns(t => (t + 1) % 4); setX(.5); setY(.5); }}>Rotate 90°</Button>
+    <Button secondary onPress={() => { setZoom(1); setX(.5); setY(.5); setTurns(0); setFineAngle(0); }}>Reset crop</Button>
+    {error ? <Text style={s.error}>{error}</Text> : null}
+    <Button disabled={!image} onPress={() => { try { save(canvasRef.current.toDataURL("image/jpeg", .96)); } catch (e) { setError(e.message); } }}>Use this crop for grading</Button>
+    <Button secondary onPress={close}>Cancel</Button>
+  </ScrollView></Modal>;
+}
+
+function Photo({ side, photo, sample, open, useSample, rotate, adjust, resetAuto }) {
+  const [editing, setEditing] = useState(false);
+  return <View style={s.photo}>{editing && photo && Platform.OS === "web" ? <ManualCrop photo={photo} close={() => setEditing(false)} save={uri => { adjust(uri); setEditing(false); }} /> : null}<Text style={s.photoTitle}>{side}</Text><Image source={{ uri: photo?.previewUri || photo?.uri || sample }} style={[s.cardImage, !photo && side === "Back" && s.sampleBackUpright]} resizeMode="contain" /><Button onPress={open}>Scan {side.toLowerCase()}</Button>{photo ? <Button secondary onPress={rotate}>Rotate photo ↻</Button> : <Button secondary onPress={useSample}>Use demo image</Button>}{photo && Platform.OS === "web" ? <Button secondary onPress={() => setEditing(true)}>Adjust crop / zoom</Button> : null}{photo?.manualUri ? <Button secondary onPress={resetAuto}>Reset to auto crop</Button> : null}<Text style={s.small}>{photo?.manualUri ? "Manual crop active" : "Auto crop active"}</Text><Text numberOfLines={2} style={s.small}>{photo?.scanning ? "Detecting and clipping card…" : photo?.boundaryDetected === false ? "Guide crop used—make sure only the card fills the outline" : photo?.name || "Demo image"}</Text></View>;
+}
+
+function SurfaceImageTools({ uri }) {
+  const [mode, setMode] = useState("Compare");
+  const [split, setSplit] = useState(50);
+  const [strength, setStrength] = useState(55);
+  const [point, setPoint] = useState([0.5, 0.5]);
+  const [status, setStatus] = useState("Loading image…");
+  const canvas = useRef(null);
+  const buffers = useRef(null);
+  const W = 360, H = 504;
+  useEffect(() => {
+    if (Platform.OS !== "web" || !uri) return;
+    let active = true;
+    buffers.current = null;
+    setStatus("Loading image…");
+    const image = new window.Image();
+    image.onload = () => {
+      if (!active) return;
+      try {
+        const original = document.createElement("canvas");
+        original.width = W; original.height = H;
+        const ctx = original.getContext("2d");
+        ctx.drawImage(image, 0, 0, W, H);
+        const pixels = ctx.getImageData(0, 0, W, H);
+        buffers.current = { original, pixels };
+        setStatus("ready");
+      } catch (e) { setStatus("Image pixels unavailable for inspection."); }
+    };
+    image.onerror = () => { if (active) setStatus("Could not load inspection photo."); };
+    image.src = uri;
+    return () => { active = false; };
+  }, [uri]);
+  useEffect(() => {
+    if (Platform.OS !== "web" || status !== "ready" || !canvas.current || !buffers.current) return;
+    try {
+      const {original, pixels} = buffers.current;
+      const ctx = canvas.current.getContext("2d");
+      const src = pixels.data;
+      const out = ctx.createImageData(W,H);
+      const lum = (x,y) => { const k=(Math.max(0,Math.min(H-1,y))*W+Math.max(0,Math.min(W-1,x)))*4; return .299*src[k]+.587*src[k+1]+.114*src[k+2]; };
+      const t = strength/100;
+      for(let y=0;y<H;y++) for(let x=0;x<W;x++) {
+        const k=(y*W+x)*4;
+        const l=lum(x,y), dx=lum(x+1,y)-lum(x-1,y), dy=lum(x,y+1)-lum(x,y-1);
+        const detail=l-(lum(x-1,y)+lum(x+1,y)+lum(x,y-1)+lum(x,y+1))/4;
+        for(let c=0;c<3;c++) {
+          let v=src[k+c];
+          if(mode==='Edge map') v=Math.hypot(dx,dy)*(1+4*t);
+          else if(mode==='Raking light') v=128+(dx+dy)*(0.4+1.8*t);
+          else v=(v-128)*(1+.65*t)+128+20*t+detail*1.2*t;
+          out.data[k+c]=v;
+        }
+        out.data[k+3]=255;
+      }
+      ctx.putImageData(out,0,0);
+      if(mode==='Compare') {
+        const cut=Math.round(W*split/100);
+        if(cut>0) ctx.drawImage(original,0,0,cut,H,0,0,cut,H);
+        ctx.fillStyle='#fff'; ctx.fillRect(cut-1,0,2,H);
+      } else if(mode==='Loupe') {
+        ctx.drawImage(original,0,0);
+        const x=point[0]*W,y=point[1]*H,r=55,z=3;
+        ctx.save(); ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.clip();
+        ctx.translate(x,y); ctx.scale(z,z); ctx.translate(-x,-y); ctx.drawImage(original,0,0); ctx.restore();
+        ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.strokeStyle='white'; ctx.lineWidth=3; ctx.stroke();
+      }
+    } catch(e) { setStatus("Unable to render analysis view."); }
+  }, [status, uri, mode, split, strength, point]);
+  if (Platform.OS !== "web" || !uri) return null;
+  const move = e => { if(mode!=="Loupe" && mode!=="Compare") return; const r=e.currentTarget.getBoundingClientRect(); const x=Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)); const y=Math.max(0,Math.min(1,(e.clientY-r.top)/r.height)); if(mode==='Loupe') setPoint([x,y]); else if(e.buttons || e.type==='pointerdown') setSplit(Math.round(x*100)); };
+  return <View style={{marginVertical:12,gap:8}}>
+    <Text style={s.blockTitle}>Image analysis tools</Text>
+    <Text style={s.small}>Compare the unenhanced crop with a visual enhancement. Edge and simulated lighting views highlight artwork as well as possible wear; they do not measure scratches or depth.</Text>
+    <View style={{flexDirection:'row',flexWrap:'wrap',gap:6}}>{['Compare','Loupe','Raking light','Edge map','Enhanced'].map(m=><Pressable key={m} onPress={()=>setMode(m)} accessibilityRole="button" accessibilityState={{selected:mode===m}} style={{padding:8,borderWidth:1,borderRadius:6,borderColor:mode===m?'#2563eb':'#94a3b8',backgroundColor:mode===m?'#dbeafe':'#fff'}}><Text>{m}</Text></Pressable>)}</View>
+    {status!=='ready' && <Text style={s.small}>{status}</Text>}
+    {mode==='Compare' && <Text style={s.small}>Original crop (left) / Enhanced (right) — drag divider</Text>}
+    <canvas ref={canvas} width={W} height={H} onPointerDown={move} onPointerMove={move} style={{width:'100%',maxWidth:W,height:'auto',alignSelf:'center',borderRadius:6,touchAction:'none',cursor:mode==='Loupe'?'crosshair':mode==='Compare'?'ew-resize':'default'}} />
+    {mode==='Compare' && <><Text style={s.small}>Reveal: {split}%</Text><input aria-label="Before after reveal" type="range" min="0" max="100" value={split} onChange={e=>setSplit(Number(e.target.value))}/></>}
+    {mode!=='Loupe' && <><Text style={s.small}>Enhancement strength: {strength}%</Text><input aria-label="Enhancement strength" type="range" min="0" max="100" value={strength} onChange={e=>setStrength(Number(e.target.value))}/></>}
+    {mode==='Loupe' && <Text style={s.small}>Move or drag over the card to inspect at 3×.</Text>}
+  </View>;
+}
+
+function CardInspection({ data }) {
+  const [side, setSide] = useState("front");
+  const [region, setRegion] = useState("Full card");
+  const [overlay, setOverlay] = useState(true);
+  const ratios = data.centering_ratios;
+  const uri = data[`${side}_preview`];
+  const format = value => Number.isFinite(value) ? `${Math.round(value)}/${100 - Math.round(value)}` : "Not measured";
+  const regions = { "Full card": [0, 0, 1], "Center": [.5, .5, 2], "Top left": [0, 0, 3], "Top right": [1, 0, 3], "Bottom left": [0, 1, 3], "Bottom right": [1, 1, 3], "Top edge": [.5, 0, 2], "Bottom edge": [.5, 1, 2], "Left edge": [0, .5, 2], "Right edge": [1, .5, 2] };
+  const [x, y, scale] = regions[region];
+  const width = 180, height = 252;
+  const quality = data.scores?.["Photo quality"];
+  const lr = ratios?.[`${side}_lr`], tb = ratios?.[`${side}_tb`];
+  if (!uri || data.demo_only) return null;
+  return <View style={s.note}>
+    <Text style={s.blockTitle}>Card inspection · {side}</Text>
+    <Text style={s.small}>2D photographic inspection only. Enlarged regions are for manual review, not verified damage detection.</Text>
+    {Number.isFinite(quality) && quality < 75 ? <Text style={{ color: "#b45309", fontWeight: "700" }}>Photo quality is low. Retake both sides in diffuse light with all four corners visible before trusting the grade.</Text> : null}
+    <View style={s.stats}>
+      <Button secondary onPress={() => { setSide(side === "front" ? "back" : "front"); setRegion("Full card"); }}>Show {side === "front" ? "back" : "front"}</Button>
+      <Button secondary onPress={() => setOverlay(!overlay)}>{overlay ? "Hide guides" : "Show guides"}</Button>
+    </View>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, marginVertical: 8 }}>
+      {Object.keys(regions).map(name => <Pressable key={name} onPress={() => setRegion(name)} accessibilityRole="button" accessibilityState={{ selected: region === name }} style={{ padding: 8, borderWidth: 1, borderRadius: 6, borderColor: region === name ? "#2563eb" : "#94a3b8", backgroundColor: region === name ? "#dbeafe" : "#fff" }}><Text style={{ color: "#172554" }}>{name}</Text></Pressable>)}
+    </View>
+    <Text style={s.small}>{region} · {scale}×</Text>
+    <View style={{ width, height, alignSelf: "center", overflow: "hidden", position: "relative" }}>
+      <Image accessibilityLabel={`${side} card ${region}`} source={{ uri }} resizeMode="stretch" style={{ position: "absolute", width: width * scale, height: height * scale, left: -x * width * (scale - 1), top: -y * height * (scale - 1) }} />
+      {overlay && region === "Full card" ? <View pointerEvents="none" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, borderWidth: 2, borderColor: "#22d3ee" }}><View style={{ position: "absolute", left: "50%", top: 0, bottom: 0, width: 1, backgroundColor: "#22d3ee" }} /><View style={{ position: "absolute", top: "50%", left: 0, right: 0, height: 1, backgroundColor: "#22d3ee" }} /></View> : null}
+    </View>
+    <Text style={s.small}>Guides show the geometric midpoint, not detected print borders.</Text>
+    <SurfaceImageTools key={uri} uri={uri} />
+    <Text style={s.blockTitle}>Estimated centering</Text>
+    {[["Left / right", lr], ["Top / bottom", tb]].map(([label, value]) => <View key={label} style={{ marginVertical: 5 }}><Text style={s.small}>{label}: {format(value)}</Text>{Number.isFinite(value) && value >= 0 && value <= 100 ? <View style={{ flexDirection: "row", height: 8, borderRadius: 4, overflow: "hidden" }}><View style={{ width: `${value}%`, backgroundColor: "#2563eb" }} /><View style={{ flex: 1, backgroundColor: "#94a3b8" }} /></View> : null}</View>)}
+  </View>;
 }
 
 function Report({ data, selectCandidate }) {
   if (!data) return <View style={s.empty}><Text style={s.spark}>✦</Text><Text style={s.emptyTitle}>No report yet</Text><Text style={s.muted}>Capture both sides or use the sample, then analyze the card.</Text></View>;
+  const status = scoreStatus(data.scores);
   return <View style={s.report}>
     {data.demo_only ? <View style={s.demoNotice}><Text style={s.noteTitle}>PREPARED CLASSROOM DEMO — NOT A LIVE GRADE</Text><Text style={s.noteText}>This result and its prices are illustrative values. Use the QR scanner for experimental image-based assessment.</Text></View> : null}
-    <View style={s.reportHead}><View style={s.identity}><Text style={s.kicker}>IDENTIFIED CARD</Text><Text style={s.cardName}>{data.card_name}</Text><Text style={s.muted}>{data.set_name} · {data.card_number}{"\n"}{data.variant}</Text></View><View style={s.grade}><Text style={s.gradeLabel}>ESTIMATED</Text><Text style={s.gradeValue}>{data.estimated_grade}</Text><Text style={s.gradeLabel}>Range {data.grade_range}</Text></View></View>
-    <View style={s.stats}>{[["Condition", data.condition], ["Photo quality", data.demo_only ? "Demo only" : `${Math.round(data.confidence * 100)}%`], ["Centering", data.centering.split(" front")[0]]].map(([a,b]) => <View key={a} style={s.stat}><Text style={s.small}>{a}</Text><Text style={s.statValue}>{b}</Text></View>)}</View>
+    <View style={s.reportHead}><View style={s.identity}><Text style={s.kicker}>IDENTIFIED CARD</Text><Text style={s.cardName}>{data.card_name}</Text><Text style={s.muted}>{data.set_name} · {data.card_number}{"\n"}{data.variant}</Text><Text style={s.small}>{status.label}</Text></View><View style={[s.grade, { borderColor: status.color, borderWidth: 4 }]}><Text style={s.gradeLabel}>UNOFFICIAL</Text><Text style={s.gradeValue}>{data.estimated_grade}</Text><Text style={s.gradeLabel}>Range {data.grade_range}</Text></View></View>
+    <View style={s.stats}>{[["Condition", data.condition], ...Object.entries(data.scores ?? {}).map(([name, score]) => [name, `${score}/100`])].map(([a,b]) => <View key={a} style={s.stat}><Text style={s.small}>{a}</Text><Text style={s.statValue}>{b}</Text></View>)}</View>
+    <CardInspection key={data.assessment_id} data={data} />
     <Text style={s.blockTitle}>Visible-defect review</Text>{data.defects.map(d => <View key={d.category} style={s.defect}><View style={[s.dot, d.severity === "none" && s.good]} /><View><Text style={s.defectTitle}>{d.category}</Text><Text style={s.small}>{d.category === "Photo quality" ? d.result.split(" | Experimental CLIP:")[0] : d.result}</Text></View></View>)}
     <View style={s.stats}><View style={s.stat}><Text style={s.small}>Raw market estimate</Text><Text style={s.price}>{data.raw_market_price > 0 ? `$${data.raw_market_price.toFixed(2)}` : "No price data"}</Text></View><View style={s.stat}><Text style={s.small}>Rough graded-price estimate</Text><Text style={s.price}>{data.graded_market_price > 0 ? `$${data.graded_market_price.toFixed(2)}` : "Estimate unavailable"}</Text></View></View>
     {data.card_candidates?.length > 1 ? <View style={s.candidateBox}><Text style={s.blockTitle}>Possible card matches</Text><Text style={s.small}>Not the right card? Pick another match to load its market price.</Text>{data.card_candidates.map((candidate, index) => {
@@ -236,7 +404,7 @@ function DesktopApp() {
   }, [phoneSession?.session_id]);
   async function refreshHistory() { try { const r = await fetch(`${API_URL}/api/assessments`); if (r.ok) setHistory(await r.json()); } catch {} }
   async function appendPhoto(form, key, photo, sample) {
-    if (Platform.OS === "web") { const response = await fetch(photo?.uri || sample); form.append(key, await response.blob(), photo?.name || `sample_${key}.svg`); }
+    if (Platform.OS === "web") { const response = await fetch(photo?.manualUri || photo?.uri || sample); form.append(key, await response.blob(), photo?.name || `sample_${key}.svg`); }
     else if (photo) form.append(key, { uri: photo.uri, name: photo.name, type: photo.type });
     else throw new Error(`Capture the card ${key} before analyzing on a phone.`);
   }
@@ -250,6 +418,7 @@ function DesktopApp() {
         form.append("image", await response.blob(), photo.name);
       } else form.append("image", { uri: photo.uri, name: photo.name, type: photo.type });
       form.append("rotation", String(requestedRotation));
+      form.append("side", side.toLowerCase());
       const response = await fetch(`${API_URL}/api/crop`, { method: "POST", body: form });
       const body = await response.json();
       if (!response.ok) throw new Error(body.detail || "Card clipping failed.");
@@ -280,10 +449,10 @@ function DesktopApp() {
   async function analyze() {
     setLoading(true); setError(""); setResult(null);
     try {
-      const form = new FormData(); await appendPhoto(form, "front", photos.Front, samples.Front); await appendPhoto(form, "back", photos.Back, samples.Back); form.append("card_id", cardId); form.append("card_hint", cardHint); form.append("set_hint", (!photos.Front && !photos.Back && cardHint.trim() && demoCards.find(c => c.id === cardId)?.set) || ""); form.append("front_rotation", String(photos.Front?.rotation || 0)); form.append("back_rotation", String(photos.Back?.rotation || 0));
+      const form = new FormData(); await appendPhoto(form, "front", photos.Front, samples.Front); await appendPhoto(form, "back", photos.Back, samples.Back); form.append("card_id", cardId); form.append("card_hint", cardHint); form.append("set_hint", (cardHint.trim() && (!photos.Front || photos.Front.uri === samples.Front) && demoCards.find(c => c.id === cardId && `${c.title} ${c.number}`.trim().toLowerCase() === cardHint.trim().toLowerCase())?.set) || ""); form.append("front_rotation", String(photos.Front?.rotation || 0)); form.append("back_rotation", String(photos.Back?.rotation || 0)); form.append("front_manual", String(!!photos.Front?.manualUri)); form.append("back_manual", String(!!photos.Back?.manualUri));
       const response = await fetch(`${API_URL}/api/assessments`, { method: "POST", body: form }); const body = await response.json(); if (!response.ok) throw new Error(body.detail || "Analysis failed.");
       setResult(body);
-      setPhotos({ Front: { uri: body.front_preview, name: "Auto-cropped front" }, Back: { uri: body.back_preview, name: "Auto-cropped back" } });
+      setPhotos(old => ({ Front: { ...(old.Front || { uri: samples.Front, name: "Sample front", rotation: 0 }), previewUri: body.front_preview }, Back: { ...(old.Back || { uri: samples.Back, name: "Sample back", rotation: 0 }), previewUri: body.back_preview } }));
       await refreshHistory();
     } catch (e) { setError(e.message || "Cannot reach the DeckFlow API."); } finally { setLoading(false); }
   }
@@ -305,7 +474,7 @@ function DesktopApp() {
         <View style={s.aiStatus}><View style={s.liveDot} /><View><Text style={s.aiLive}>AI LIVE</Text><Text style={s.small}>Card detection, OCR identification and visual pre-grading are active</Text></View></View>
         <Text style={s.blockTitle}>REAL CARD SCAN · EXPERIMENTAL</Text><Text style={s.small}>The QR upload and live image processing remain available; results are unvalidated and may be incorrect.</Text>
         <View style={s.phoneBox}><Text style={s.phoneTitle}>Use your phone camera</Text><Text style={s.small}>Scan once, then keep this page open. The same QR accepts as many card pairs as you want—no IP address or Wi-Fi setup needed.</Text>{phoneSession ? <View style={s.qrRow}><Image source={{uri:phoneSession.qr_data_url}} style={s.qrImage} /><View style={{flex:1}}><Text style={s.phoneState}>{phoneSession.upload_count ? `✓ ${phoneSession.upload_count} card${phoneSession.upload_count === 1 ? "" : "s"} received · ready for another` : "● Ready for your first card"}</Text><Text style={s.small}>Secure phone link active</Text></View></View> : <View style={s.qrLoading}><ActivityIndicator color="#173c2e" /><Text style={s.small}>Creating secure phone link…</Text></View>}</View>
-        <View style={s.photos}><Photo side="Front" photo={photos.Front} sample={samples.Front} open={() => setCameraSide("Front")} useSample={() => { setCardHint(demoCards.find(c => c.id === cardId)?.title + " " + (demoCards.find(c => c.id === cardId)?.number || "")); clipPhoto("Front", {uri:samples.Front,name:"Demo front",type:"image/png",rotation:0}); }} rotate={() => clipPhoto("Front", photos.Front, (photos.Front.rotation + 1) % 4)} /><Photo side="Back" photo={photos.Back} sample={samples.Back} open={() => setCameraSide("Back")} useSample={() => clipPhoto("Back", {uri:samples.Back,name:"Demo back",type:"image/png",rotation:0})} rotate={() => clipPhoto("Back", photos.Back, (photos.Back.rotation + 1) % 4)} /></View>
+        <View style={s.photos}><Photo side="Front" photo={photos.Front} sample={samples.Front} open={() => setCameraSide("Front")} useSample={() => { setCardHint(demoCards.find(c => c.id === cardId)?.title + " " + (demoCards.find(c => c.id === cardId)?.number || "")); clipPhoto("Front", {uri:samples.Front,name:"Demo front",type:"image/png",rotation:0}); }} resetAuto={() => { setResult(null); clipPhoto("Front", { ...photos.Front, manualUri: undefined }, 0); }} adjust={uri => { setResult(null); setPhotos(old => ({ ...old, Front: { ...old.Front, manualUri: uri, previewUri: uri, rotation: 0, boundaryDetected: true } })); }} rotate={() => clipPhoto("Front", { ...photos.Front, manualUri: undefined }, ((photos.Front.rotation || 0) + 1) % 4)} /><Photo side="Back" photo={photos.Back} sample={samples.Back} open={() => setCameraSide("Back")} useSample={() => clipPhoto("Back", {uri:samples.Back,name:"Demo back",type:"image/png",rotation:0})} resetAuto={() => { setResult(null); clipPhoto("Back", { ...photos.Back, manualUri: undefined }, 0); }} adjust={uri => { setResult(null); setPhotos(old => ({ ...old, Back: { ...old.Back, manualUri: uri, previewUri: uri, rotation: 0, boundaryDetected: true } })); }} rotate={() => clipPhoto("Back", { ...photos.Back, manualUri: undefined }, ((photos.Back.rotation || 0) + 1) % 4)} /></View>
         <Button onPress={analyze} disabled={loading}>{loading ? "Analyzing…" : "Analyze real card (experimental)"}</Button>{error ? <Text accessibilityRole="alert" style={s.error}>{error}</Text> : null}<Text style={s.disclaimer}>Unofficial estimate only. DeckFlow does not replace professional grading.</Text>
       </View><View style={s.panel}><Text style={s.step}>02 · ASSESSMENT</Text><Text style={s.panelTitle}>{result ? `Report ${result.assessment_id}` : "Assessment report"}</Text>{loading ? <LoadingRunner /> : <Report data={result} selectCandidate={selectCandidate} />}</View></View>
       <View style={s.panel}><Text style={s.step}>03 · HISTORY</Text><Text style={s.panelTitle}>Recent assessments</Text>{history.length ? <View style={s.history}>{history.map(x => <Pressable key={x.created_at} onPress={() => setResult(x)} style={s.historyItem}><View><Text style={s.choiceTitle}>{x.card_name}</Text><Text style={s.small}>{x.set_name} · {x.card_number}</Text></View><View style={s.historyRight}><Text style={s.historyGrade}>{x.estimated_grade}</Text><Text style={s.small}>${x.raw_market_price.toFixed(2)} raw</Text></View></Pressable>)}</View> : <Text style={s.muted}>No assessments saved in this session.</Text>}</View>

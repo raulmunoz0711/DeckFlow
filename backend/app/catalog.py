@@ -66,3 +66,50 @@ def candidates(query: str, limit=6):
         for _, row in ranked[:limit]
     ]
 
+
+
+# DECKFLOW_LIVE_CATALOG_V1
+async def live_candidates(query: str, set_hint: str = "") -> list[dict]:
+    """Resolve explicit English name/number hints against TCGdex, not demo IDs."""
+    import httpx
+    match = re.search(r"(?<!\d)(\d{1,4})\s*/\s*(\d{1,4})(?!\d)", query)
+    if not match:
+        return []
+    wanted = (int(match[1]), int(match[2]))
+    def norm(value):
+        return " ".join(re.sub(r"[^a-z0-9 ]", " ", str(value or "").casefold()).split())
+    name = norm(query[:match.start()] + " " + query[match.end():])
+    if len(name) < 3:
+        return []
+    base = "https://api.tcgdex.net/v2/en"
+    import asyncio
+    try:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+            res = await client.get(base + "/cards", params={"name": "eq:" + name, "pagination:itemsPerPage": 100})
+            res.raise_for_status()
+            rows = res.json()
+            if not isinstance(rows, list):
+                return []
+            ids = [r["id"] for r in rows if isinstance(r, dict) and norm(r.get("name")) == name and str(r.get("localId", "")).isdigit() and int(r["localId"]) == wanted[0] and re.fullmatch(r"[A-Za-z0-9_.+-]+", str(r.get("id", "")))]
+            if len(ids) > 20 or len(rows) >= 100:
+                return []  # avoid silently selecting from truncated results
+            async def detail(cid):
+                from urllib.parse import quote
+                try:
+                    r = await client.get(base + "/cards/" + quote(cid, safe=""))
+                    r.raise_for_status()
+                    c = r.json()
+                    st = c.get("set") or {}
+                    counts = st.get("cardCount") or {}
+                    if c.get("id") != cid or norm(c.get("name")) != name or int(c.get("localId")) != wanted[0]:
+                        return None
+                    if set_hint and norm(st.get("name")) != norm(set_hint):
+                        return None
+                    if wanted[1] not in (counts.get("official"), counts.get("total")):
+                        return None
+                    return {"card_name": c["name"], "set_name": st.get("name", "Unknown set"), "card_number": f"{c['localId']}/{wanted[1]}", "variant": "TCGdex live catalog candidate — confirm printing", "tcgdex_id": "en:" + cid, "justtcg_id": None, "image_url": c.get("image"), "match_basis": "exact_number"}
+                except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError):
+                    return None
+            return [r for r in await asyncio.gather(*(detail(cid) for cid in ids)) if r is not None]
+    except (httpx.HTTPError, ValueError, TypeError):
+        return []

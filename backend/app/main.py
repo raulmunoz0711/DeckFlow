@@ -21,6 +21,15 @@ from app.grading import analyze_crops, crop_preview, encode_preview, _decode, _e
 from app.identification import OCR_NO_MATCH, identify_card_candidates
 from app.pricing import get_prices
 
+#new
+import tempfile
+import cv2
+
+from pathlib import Path
+from starlette.datastructures import Headers
+from starlette.concurrency import run_in_threadpool
+from app.video_processing import process_video
+
 app = FastAPI(title="DeckFlow Demo API", version="0.2.0")
 app.add_middleware(
     CORSMiddleware,
@@ -32,6 +41,14 @@ app.add_middleware(
 
 ALLOWED_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_BYTES = 10 * 1024 * 1024
+
+ALLOWED_VIDEO_TYPES = {
+    "video/mp4",
+    "video/quicktime",
+    "video/webm"
+}
+
+MAX_VIDEO_BYTES = 30 * 1024 * 1024
 
 # DECKFLOW_REAL_DEMO_CATALOG_V1
 CARD_PROFILES = {'charizard-ex-223': {'card_name': 'Charizard ex',
@@ -160,14 +177,125 @@ MOBILE_SESSIONS: dict[str, dict] = {}
 
 async def read_image(upload: UploadFile, side: str) -> bytes:
     if upload.content_type not in ALLOWED_TYPES:
-        raise HTTPException(status_code=400, detail=f"The {side} file must be a JPG, PNG, or WEBP image.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"The {side} file must be a JPG, PNG, or WEBP image."
+        )
+
     data = await upload.read()
+
     if len(data) < 100:
-        raise HTTPException(status_code=400, detail=f"The {side} image is empty or too small. Please capture it again.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"The {side} image is empty or too small. Please capture it again."
+        )
+
     if len(data) > MAX_BYTES:
-        raise HTTPException(status_code=400, detail=f"The {side} image exceeds 10 MB.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"The {side} image exceeds 10 MB."
+        )
+
+    return data
+async def read_video(upload: UploadFile, side: str):
+    if upload.content_type not in ALLOWED_VIDEO_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The {side} video must be MP4, MOV or WEBM."
+        )
+
+    data = await upload.read(MAX_VIDEO_BYTES + 1)
+
+    if not data:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The {side} video is empty."
+        )
+
+    if len(data) > MAX_VIDEO_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"The {side} video exceeds 30 MB."
+        )
+
     return data
 
+@app.post("/api/assessments/video", response_model=Assessment)
+async def create_video_assessment(
+    front_video: Annotated[UploadFile, File()],
+    back_video: Annotated[UploadFile, File()],
+    card_hint: Annotated[str, Form()] = "",
+    set_hint: Annotated[str, Form()] = "",
+):
+    front_data = await read_video(front_video, "front")
+    back_data = await read_video(back_video, "back")
+
+    if front_data == back_data:
+        raise HTTPException(
+            status_code=422,
+            detail="Record separate front and back videos."
+        )
+
+    try:
+        with tempfile.TemporaryDirectory() as directory:
+
+            front_path = Path(directory) / "front_video"
+            back_path = Path(directory) / "back_video"
+
+            front_path.write_bytes(front_data)
+            back_path.write_bytes(back_data)
+
+            front_frames = await run_in_threadpool(
+                process_video,
+                front_path
+            )
+
+            back_frames = await run_in_threadpool(
+                process_video,
+                back_path,
+                back=True
+            )
+
+            front_image = front_frames[0]
+            back_image = back_frames[0]
+
+            front_ok, front_encoded = cv2.imencode(
+                ".png", front_image
+            )
+
+            back_ok, back_encoded = cv2.imencode(
+                ".png", back_image
+            )
+
+            if not front_ok or not back_ok:
+                raise ValueError("Could not encode card frames")
+
+    except (ValueError, cv2.error) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=str(exc)
+        ) from exc
+
+    front_upload = UploadFile(
+        file=io.BytesIO(front_encoded.tobytes()),
+        filename="front.png",
+        headers=Headers({"content-type": "image/png"})
+    )
+
+    back_upload = UploadFile(
+        file=io.BytesIO(back_encoded.tobytes()),
+        filename="back.png",
+        headers=Headers({"content-type": "image/png"})
+    )
+
+    return await create_assessment(
+        front=front_upload,
+        back=back_upload,
+        card_hint=card_hint,
+        set_hint=set_hint,
+        front_manual=True,
+        back_manual=True
+    )
 
 @app.get("/api/health")
 def health() -> dict[str, str]:

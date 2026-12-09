@@ -319,7 +319,8 @@ def analyze_card(front_data: bytes, back_data: bytes) -> GradeResult:
     return analyze_crops(front, back, front_found, back_found)
 
 
-def analyze_crops(front: np.ndarray, back: np.ndarray, front_found: bool, back_found: bool) -> GradeResult:
+# NEW: Video and 3D grading — optional acquisition-only quality handling.
+def analyze_crops(front: np.ndarray, back: np.ndarray, front_found: bool, back_found: bool, *, video=False) -> GradeResult:
     hf, vf, df = _centering(front)
     hb, vb, db = _centering(back)
 
@@ -347,6 +348,10 @@ def analyze_crops(front: np.ndarray, back: np.ndarray, front_found: bool, back_f
     correlated_lines = min(front_surface, back_surface)
     surface_penalty = min(0.8, glare * 3.0 + darkness * 1.0) + max(0.0, correlated_lines - 0.45) * 5.0
     focus_penalty = min(1.8, max(0.0, 110.0 - sharpness) / 65.0)
+    # NEW: Video and 3D grading — blur/glare are acquisition issues, not wear.
+    if video:
+        focus_penalty = 0.0
+        surface_penalty = max(0.0, correlated_lines - 0.45) * 5.0
     baseline = max(1.0, min(10.0, 10.0 - centering_penalty - edge_penalty - corner_penalty - surface_penalty - focus_penalty))
     clip_signal = _clip_back_condition(back)
     # CLIP is not trained for card grading. Limit its influence to at most one point.
@@ -370,6 +375,9 @@ def analyze_crops(front: np.ndarray, back: np.ndarray, front_found: bool, back_f
         {"category": "Surface", "result": f"Provisional grade deduction: {surface_penalty:.2f} points from glare, darkness, and line signals present on both sides. Artwork/line signal {surface_anomaly * 100:.0f}%; glare {glare * 100:.1f}%. These signals are not verified damage.", "severity": surface_severity},
         {"category": "Photo quality", "result": f"Focus score {sharpness:.0f}", "severity": focus_severity},
     ]
+    # NEW: Video and 3D grading — report only line-based surface penalty for video.
+    if video:
+        defects[3]["result"] = f"Unverified line-pattern deduction: {surface_penalty:.2f} points. Glare {glare * 100:.1f}% is acquisition quality, not damage."
     if clip_signal:
         defects[-1]["result"] += f" | Experimental CLIP: {ai_label} (relative text match {ai_similarity:.0%}, not grading confidence)"
     else:
@@ -385,3 +393,25 @@ def analyze_crops(front: np.ndarray, back: np.ndarray, front_found: bool, back_f
         "Edges": round(100 * (1 - min(1, whitening))),
     }
     return GradeResult(grade, round(confidence, 2), f"{hf:.0f}/{100-hf:.0f} front, {hb:.0f}/{100-hb:.0f} back", defects, _condition(grade, scores["Photo quality"]), note, scores, {"front_lr": hf, "front_tb": vf, "back_lr": hb, "back_tb": vb})
+
+
+# NEW: Video and 3D grading — aggregate provisional observations across frames.
+def analyze_video_frames(front_frames, back_frames):
+    # Cycle shorter side so every selected observation contributes.
+    count = max(len(front_frames), len(back_frames))
+    results = [analyze_crops(front_frames[i % len(front_frames)],
+                            back_frames[i % len(back_frames)], True, True, video=True)
+               for i in range(count)]
+    grade = round(float(np.median([r.grade for r in results])) * 2) / 2
+    representative = min(results, key=lambda r: abs(r.grade - grade))
+    scores = {key: round(float(np.median([r.scores[key] for r in results])))
+              for key in representative.scores}
+    ratios = {key: float(np.median([r.centering_ratios[key] for r in results]))
+              for key in representative.centering_ratios}
+    defects = [dict(d) for d in representative.defects]
+    defects.append({"category": "Video coverage", "severity": "low" if count < 3 else "none",
+                    "result": f"{len(front_frames)} front and {len(back_frames)} back frames; median provisional grade. Individual damage signals are not verified."})
+    return GradeResult(grade, round(float(np.median([r.confidence for r in results])), 2),
+                       f"{ratios['front_lr']:.0f}/{100-ratios['front_lr']:.0f} front, {ratios['back_lr']:.0f}/{100-ratios['back_lr']:.0f} back",
+                       defects, _condition(grade, scores["Photo quality"]),
+                       "Experimental multi-frame estimate; not a measured physical reconstruction.", scores, ratios)

@@ -20,7 +20,8 @@ def _ocr_candidates(data: bytes) -> list[str]:
     if image is None:
         return []
     lines: list[str] = []
-    card, _ = _extract_card(image)
+    # NEW: Video and 3D grading — do not crop an already standardized card again.
+    card = image if image.shape[:2] == (840, 600) else _extract_card(image)[0]
     # Browser cameras can report orientation inconsistently. OCR every rotation
     # and favor card-name/collector-number lines when searching JustTCG.
     for rotated in (card, cv2.rotate(card, cv2.ROTATE_90_CLOCKWISE), cv2.rotate(card, cv2.ROTATE_180), cv2.rotate(card, cv2.ROTATE_90_COUNTERCLOCKWISE)):
@@ -158,3 +159,43 @@ async def identify_card_candidates(front_data: bytes, hint: str = "") -> tuple[l
     if not has_api_key():
         return [], "Local card not identified; scan again or enter its name and number"
     return await _original_identify_card_candidates(front_data, hint)
+
+
+# NEW: Video and 3D grading — OCR several selected front images.
+async def identify_video_candidates(front_frames, hint=""):
+    if hint.strip():
+        ok, encoded = cv2.imencode(".png", front_frames[0])
+        return await identify_card_candidates(encoded.tobytes(), hint) if ok else ([], OCR_NO_MATCH)
+    from starlette.concurrency import run_in_threadpool
+    from collections import Counter
+    votes = Counter()
+    profiles = {}
+    for frame in front_frames[:3]:
+        ok, encoded = cv2.imencode(".png", frame)
+        if not ok:
+            continue
+        try:
+            lines = await run_in_threadpool(_ocr_candidates, encoded.tobytes())
+        except (pytesseract.TesseractError, RuntimeError):
+            continue
+        # Require name and collector number evidence together for automatic identification.
+        numbers = set(re.findall(r"\b\d{1,4}\s*/\s*\d{1,4}\b", " ".join(lines)))
+        keys = set()
+        # Catalog searches require a name; build name + number queries from OCR lines.
+        for number in numbers:
+            for line in lines[:12]:
+                name = re.sub(r"\b\d{1,4}\s*/\s*\d{1,4}\b", "", line)
+                name = re.sub(r"\b(?:HP\s*\d+|\d+\s*HP)\b.*$", "", name, flags=re.I).strip(" .-'")
+                if not 3 <= len(name) <= 40 or not re.search(r"[A-Za-z]", name):
+                    continue
+                for item in catalog_candidates(f"{name} {number}", limit=20):
+                    if item.get("match_basis") != "exact_number":
+                        continue
+                    key = item.get("tcgdex_id") or (item.get("card_name"), item.get("set_name"), item.get("card_number"))
+                    profiles[key] = item
+                    keys.add(key)
+        votes.update(keys)
+    if not votes:
+        return [], "Video OCR could not verify name and collector number; enter a hint"
+    best = max(votes.values())
+    return [profiles[key] for key, value in votes.items() if value == best], "Multi-frame OCR + local catalog; confirm printing"

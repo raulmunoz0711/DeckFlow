@@ -3,6 +3,9 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import { StatusBar } from "expo-status-bar";
 import { useEffect, useRef, useState } from "react";
 import { scoreStatus } from "./reportScores.mjs";
+// NEW: Video and 3D grading
+import VideoCapture from "./components/VideoCapture";
+import CardViewer3D from "./components/CardViewer3D";
 import { ActivityIndicator, Image, ImageBackground, Modal, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 
 const WEB_HOST = Platform.OS === "web" && typeof window !== "undefined" ? window.location.hostname : "localhost";
@@ -245,6 +248,9 @@ function Report({ data, selectCandidate }) {
     {data.demo_only ? <View style={s.demoNotice}><Text style={s.noteTitle}>PREPARED CLASSROOM DEMO — NOT A LIVE GRADE</Text><Text style={s.noteText}>This result and its prices are illustrative values. Use the QR scanner for experimental image-based assessment.</Text></View> : null}
     <View style={s.reportHead}><View style={s.identity}><Text style={s.kicker}>IDENTIFIED CARD</Text><Text style={s.cardName}>{data.card_name}</Text><Text style={s.muted}>{data.set_name} · {data.card_number}{"\n"}{data.variant}</Text><Text style={s.small}>{status.label}</Text></View><View style={[s.grade, { borderColor: status.color, borderWidth: 4 }]}><Text style={s.gradeLabel}>UNOFFICIAL</Text><Text style={s.gradeValue}>{data.estimated_grade}</Text><Text style={s.gradeLabel}>Range {data.grade_range}</Text></View></View>
     <View style={s.stats}>{[["Condition", data.condition], ...Object.entries(data.scores ?? {}).map(([name, score]) => [name, `${score}/100`])].map(([a,b]) => <View key={a} style={s.stat}><Text style={s.small}>{a}</Text><Text style={s.statValue}>{b}</Text></View>)}</View>
+    {/* NEW: Video and 3D grading */}
+    {Platform.OS === "web" && data.card_model ? <CardViewer3D model={data.card_model} regions={data.defect_regions} /> : null}
+    {data.scan_type === "video" ? <Text style={s.small}>Video frames analyzed: {data.frames_analyzed}. Experimental median grade; not an official grade.</Text> : null}
     <CardInspection key={data.assessment_id} data={data} />
     <Text style={s.blockTitle}>Visible-defect review</Text>{data.defects.map(d => <View key={d.category} style={s.defect}><View style={[s.dot, d.severity === "none" && s.good]} /><View><Text style={s.defectTitle}>{d.category}</Text><Text style={s.small}>{d.category === "Photo quality" ? d.result.split(" | Experimental CLIP:")[0] : d.result}</Text></View></View>)}
     <View style={s.stats}><View style={s.stat}><Text style={s.small}>Raw market estimate</Text><Text style={s.price}>{data.raw_market_price > 0 ? `$${data.raw_market_price.toFixed(2)}` : "No price data"}</Text></View><View style={s.stat}><Text style={s.small}>Rough graded-price estimate</Text><Text style={s.price}>{data.graded_market_price > 0 ? `$${data.graded_market_price.toFixed(2)}` : "Estimate unavailable"}</Text></View></View>
@@ -275,7 +281,7 @@ function MobileUpload({ sessionId }) {
     } catch (e) { setMessage(e.message || "Could not reach the laptop."); } finally { setBusy(false); }
   }
   const picker = (label, file, setFile) => <View style={s.mobilePicker}><Text style={s.photoTitle}>{label}</Text><input key={`${label}-${pickerVersion}`} type="file" accept="image/*" capture="environment" onChange={e => setFile(e.target.files?.[0] || null)} style={{fontSize:16,width:"100%"}} />{file ? <Text style={s.mobileReady}>✓ {file.name}</Text> : <Text style={s.muted}>Use the rear camera and keep all four card edges visible.</Text>}</View>;
-  return <SafeAreaView style={s.mobilePage}><StatusBar style="dark" /><View style={s.mobileCard}><View style={s.logo}><Text style={s.logoText}>DF</Text></View><Text style={s.mobileTitle}>Send card to DeckFlow</Text><Text style={s.muted}>Photograph the card flat on a plain dark surface. These pictures will appear automatically on the laptop.</Text>{picker("1. Card front",front,setFront)}{picker("2. Card back",back,setBack)}<Button onPress={send} disabled={busy}>{busy ? "Sending…" : "Send to laptop"}</Button>{message ? <Text style={message.startsWith("✓") ? s.mobileSuccess : s.error}>{message}</Text> : null}</View></SafeAreaView>;
+  return <SafeAreaView style={s.mobilePage}><StatusBar style="dark" /><View style={s.mobileCard}><View style={s.logo}><Text style={s.logoText}>DF</Text></View><Text style={s.mobileTitle}>Send card to DeckFlow</Text><Text style={s.muted}>Photograph the card flat on a plain dark surface. These pictures will appear automatically on the laptop.</Text>{/* NEW: Video and 3D grading */}{Platform.OS === "web" && <VideoCapture apiUrl={API_URL} sessionId={sessionId} disabled={busy} />}{picker("1. Card front",front,setFront)}{picker("2. Card back",back,setBack)}<Button onPress={send} disabled={busy}>{busy ? "Sending…" : "Send to laptop"}</Button>{message ? <Text style={message.startsWith("✓") ? s.mobileSuccess : s.error}>{message}</Text> : null}</View></SafeAreaView>;
 }
 
 // An original mascot: a little playing-card critter built from plain Views, so it
@@ -395,8 +401,17 @@ function DesktopApp() {
         if (!response.ok) return;
         const status = await response.json(); setPhoneSession(old => ({...old,...status,qr_data_url:status.qr_data_url || old?.qr_data_url}));
         if ((status.upload_count || 0) > lastPhoneUpload.current) {
+          // NEW: Video and 3D grading — fetch completed video assessment.
+          if (status.scan_type === "video") {
+            const response = await fetch(`${API_URL}/api/mobile-sessions/${phoneSession.session_id}/video-result`);
+            if (!response.ok) return;
+            setResult(await response.json());
+            setPhotos({Front:null,Back:null}); setCardHint("");
+            await refreshHistory();
+          } else {
+            await receivePhonePhotos(phoneSession.session_id);
+          }
           lastPhoneUpload.current = status.upload_count;
-          await receivePhonePhotos(phoneSession.session_id);
         }
       } catch {}
     }, 1500);
@@ -474,6 +489,9 @@ function DesktopApp() {
         <View style={s.aiStatus}><View style={s.liveDot} /><View><Text style={s.aiLive}>AI LIVE</Text><Text style={s.small}>Card detection, OCR identification and visual pre-grading are active</Text></View></View>
         <Text style={s.blockTitle}>REAL CARD SCAN · EXPERIMENTAL</Text><Text style={s.small}>The QR upload and live image processing remain available; results are unvalidated and may be incorrect.</Text>
         <View style={s.phoneBox}><Text style={s.phoneTitle}>Use your phone camera</Text><Text style={s.small}>Scan once, then keep this page open. The same QR accepts as many card pairs as you want—no IP address or Wi-Fi setup needed.</Text>{phoneSession ? <View style={s.qrRow}><Image source={{uri:phoneSession.qr_data_url}} style={s.qrImage} /><View style={{flex:1}}><Text style={s.phoneState}>{phoneSession.upload_count ? `✓ ${phoneSession.upload_count} card${phoneSession.upload_count === 1 ? "" : "s"} received · ready for another` : "● Ready for your first card"}</Text><Text style={s.small}>Secure phone link active</Text></View></View> : <View style={s.qrLoading}><ActivityIndicator color="#173c2e" /><Text style={s.small}>Creating secure phone link…</Text></View>}</View>
+        {/* NEW: Video and 3D grading */}
+        {Platform.OS === "web" && <VideoCapture apiUrl={API_URL} disabled={loading} onBusy={setLoading} onResult={body=>{setResult(body);setError("");refreshHistory();}} />}
+        <Text style={s.blockTitle}>Photo fallback / sample cards</Text>
         <View style={s.photos}><Photo side="Front" photo={photos.Front} sample={samples.Front} open={() => setCameraSide("Front")} useSample={() => { setCardHint(demoCards.find(c => c.id === cardId)?.title + " " + (demoCards.find(c => c.id === cardId)?.number || "")); clipPhoto("Front", {uri:samples.Front,name:"Demo front",type:"image/png",rotation:0}); }} resetAuto={() => { setResult(null); clipPhoto("Front", { ...photos.Front, manualUri: undefined }, 0); }} adjust={uri => { setResult(null); setPhotos(old => ({ ...old, Front: { ...old.Front, manualUri: uri, previewUri: uri, rotation: 0, boundaryDetected: true } })); }} rotate={() => clipPhoto("Front", { ...photos.Front, manualUri: undefined }, ((photos.Front.rotation || 0) + 1) % 4)} /><Photo side="Back" photo={photos.Back} sample={samples.Back} open={() => setCameraSide("Back")} useSample={() => clipPhoto("Back", {uri:samples.Back,name:"Demo back",type:"image/png",rotation:0})} resetAuto={() => { setResult(null); clipPhoto("Back", { ...photos.Back, manualUri: undefined }, 0); }} adjust={uri => { setResult(null); setPhotos(old => ({ ...old, Back: { ...old.Back, manualUri: uri, previewUri: uri, rotation: 0, boundaryDetected: true } })); }} rotate={() => clipPhoto("Back", { ...photos.Back, manualUri: undefined }, ((photos.Back.rotation || 0) + 1) % 4)} /></View>
         <Button onPress={analyze} disabled={loading}>{loading ? "Analyzing…" : "Analyze real card (experimental)"}</Button>{error ? <Text accessibilityRole="alert" style={s.error}>{error}</Text> : null}<Text style={s.disclaimer}>Unofficial estimate only. DeckFlow does not replace professional grading.</Text>
       </View><View style={s.panel}><Text style={s.step}>02 · ASSESSMENT</Text><Text style={s.panelTitle}>{result ? `Report ${result.assessment_id}` : "Assessment report"}</Text>{loading ? <LoadingRunner /> : <Report data={result} selectCandidate={selectCandidate} />}</View></View>

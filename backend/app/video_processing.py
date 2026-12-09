@@ -1,81 +1,128 @@
+# NEW: Video and 3D grading — bounded video decoding and card selection.
+
 import cv2
 import numpy as np
+from app.grading import _extract_card, orient_card
 
-from app.grading import _extract_card
+MAX_SECONDS = 30
+MAX_PIXELS = 3840 * 2160
+MAX_DECODED = 1800
 
 
 def extract_frames(video_path, sample_fps=3):
+    if not 0 < sample_fps <= 3:
+        raise ValueError("Invalid sampling rate")
+
     video = cv2.VideoCapture(str(video_path))
 
-    if not video.isOpened():
-        video.release()
-        raise ValueError("Could not open video")
-
-    fps = video.get(cv2.CAP_PROP_FPS)
-
-    if not np.isfinite(fps) or fps <= 0:
-        video.release()
-        raise ValueError("Invalid video FPS")
-
-    interval = max(1, round(fps / sample_fps))
-
-    frames = []
-    frame_number = 0
-
     try:
-        while True:
-            success, frame = video.read()
+        fps = video.get(cv2.CAP_PROP_FPS)
+        count = video.get(cv2.CAP_PROP_FRAME_COUNT)
+        width = video.get(cv2.CAP_PROP_FRAME_WIDTH)
+        height = video.get(cv2.CAP_PROP_FRAME_HEIGHT)
 
-            if not success:
+        if not video.isOpened() or not np.isfinite(fps) or not 0 < fps <= 60:
+            raise ValueError("Unsupported video or frame rate")
+
+        if width * height > MAX_PIXELS or count > fps * MAX_SECONDS:
+            raise ValueError("Record at most 30 seconds at 4K or lower")
+
+        interval = max(1, round(fps / sample_fps))
+        frames = []
+
+        for i in range(min(MAX_DECODED, int(fps * MAX_SECONDS)) + 1):
+            ok, frame = video.read()
+
+            if not ok:
                 break
 
-            if frame_number % interval == 0:
+            if i >= min(MAX_DECODED, int(fps * MAX_SECONDS)):
+                raise ValueError("Video exceeds processing limit")
+
+            if frame.shape[0] * frame.shape[1] > MAX_PIXELS:
+                raise ValueError("Video resolution exceeds limit")
+
+            if i % interval == 0:
+                scale = min(1, 1100 / max(frame.shape[:2]))
+
+                if scale < 1:
+                    frame = cv2.resize(
+                        frame, None, fx=scale, fy=scale
+                    )
+
                 frames.append(frame)
 
-            frame_number += 1
+        if not frames:
+            raise ValueError("No video frames extracted")
+
+        return frames
 
     finally:
         video.release()
 
-    if not frames:
-        raise ValueError("No frames extracted")
-
-    return frames
-
 
 def calculate_sharpness(frame):
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
-    return cv2.Laplacian(gray, cv2.CV_64F).var()
+
+def quality(frame):
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+    glare = float(np.mean(gray > 248))
+    dark = float(np.mean(gray < 18))
+
+    return calculate_sharpness(frame) / (1 + 5 * glare + 3 * dark)
 
 
 def select_best_frames(frames, limit=10):
-    ranked_frames = sorted(
+    return sorted(
         frames,
-        key=calculate_sharpness,
+        key=quality,
         reverse=True
-    )
-
-    return ranked_frames[:limit]
+    )[:limit]
 
 
 def process_video(video_path, back=False):
+
+    # Detect the card before evaluating image quality.
     frames = extract_frames(video_path)
-    best_frames = select_best_frames(frames)
+    candidates = []
 
-    card_frames = []
-
-    for frame in best_frames:
+    for index, frame in enumerate(frames):
         card, found = _extract_card(
             frame,
             back=back,
-            auto_orient=True
+            auto_orient=False
         )
 
         if found:
-            card_frames.append(card)
+            candidates.append((quality(card), index, card))
 
-    if not card_frames:
-        raise ValueError("No card detected in video")
+    if not candidates:
+        raise ValueError(
+            "No full card detected. Use a dark background "
+            "and keep all corners visible."
+        )
 
-    return card_frames
+    # Select frames from different moments in the recording.
+    candidates.sort(
+        reverse=True,
+        key=lambda item: item[0]
+    )
+
+    selected = []
+    used = []
+
+    for _, index, card in candidates:
+
+        if any(abs(index - earlier) < 2 for earlier in used):
+            continue
+
+        selected.append(orient_card(card, back=back))
+        used.append(index)
+
+        if len(selected) >= 5:
+            break
+
+    return selected

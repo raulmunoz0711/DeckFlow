@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import re
+import asyncio
+import sqlite3
 from difflib import SequenceMatcher
 
 import cv2
 import numpy as np
 import pytesseract
+from starlette.concurrency import run_in_threadpool
 
-from app.catalog import candidates as catalog_candidates, count as catalog_count
+from app.catalog import candidates as catalog_candidates, count as catalog_count, live_candidates
 from app.grading import _extract_card
 from app.pricing import CardSearchError, has_api_key, search_cards
 
@@ -15,12 +18,12 @@ NO_KEY_MODE = "Automatic identification is off: JUSTTCG_API_KEY is not set. Add 
 OCR_NO_MATCH = "OCR could not confidently identify this card"
 
 
-def _ocr_candidates(data: bytes) -> list[str]:
+def _ocr_candidates(data: bytes, already_cropped=False) -> list[str]:
     image = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         return []
     lines: list[str] = []
-    card, _ = _extract_card(image)
+    card = image if already_cropped else _extract_card(image)[0]
     # Browser cameras can report orientation inconsistently. OCR every rotation
     # and favor card-name/collector-number lines when searching JustTCG.
     for rotated in (card, cv2.rotate(card, cv2.ROTATE_90_CLOCKWISE), cv2.rotate(card, cv2.ROTATE_180), cv2.rotate(card, cv2.ROTATE_90_COUNTERCLOCKWISE)):
@@ -67,7 +70,7 @@ def _plausible_match(candidate: str, card: dict) -> bool:
     return bool(name) and any(word in name or SequenceMatcher(None, word, name).ratio() >= .72 for word in words)
 
 
-async def identify_card_candidates(front_data: bytes, hint: str = "") -> tuple[list[dict], str]:
+async def identify_card_candidates(front_data: bytes, hint: str = "", *, already_cropped=False) -> tuple[list[dict], str]:
     matches: list[dict] = []
     seen: set[str] = set()
     async def add_results(query: str, require_similarity: bool) -> None:
@@ -85,14 +88,29 @@ async def identify_card_candidates(front_data: bytes, hint: str = "") -> tuple[l
     # Without a key every JustTCG search returns nothing, so running ~5-9 s of OCR
     # first would only delay a guaranteed miss. Say why instead.
     # DECKFLOW_TCGDEX_CATALOG_V1: local data works without JustTCG credentials.
-    local = catalog_candidates(hint) if hint.strip() else []
+    try:
+        local = catalog_candidates(hint) if hint.strip() else []
+        local_ready = bool(catalog_count())
+    except (OSError, sqlite3.Error):
+        local, local_ready = [], False
     if local:
         return local, "Local TCGdex catalog (user supplied hint; confirm printing)"
     if not has_api_key():
         # Try OCR even without a pricing key, when local catalog has been synced.
-        if catalog_count():
+        if local_ready:
             try:
-                for line in _ocr_candidates(front_data)[:10]:
+                lines = await run_in_threadpool(_ocr_candidates, front_data, already_cropped)
+                number_pattern = r"\b\d{1,4}\s*/\s*\d{1,4}\b"
+                numbers = list(dict.fromkeys(m for line in lines for m in re.findall(number_pattern, line)))[:6]
+                for line in lines[:18]:
+                    if re.search(number_pattern, line):
+                        continue
+                    for number in numbers:
+                        exact = [item for item in catalog_candidates(f"{line} {number}")
+                                 if item.get("match_basis") == "exact_number"]
+                        if exact:
+                            return exact, "OCR name and collector number + local TCGdex"
+                for line in lines[:10]:
                     local = catalog_candidates(line)
                     if local:
                         return local, "OCR + local TCGdex catalog; confirm printing"
@@ -116,7 +134,7 @@ async def identify_card_candidates(front_data: bytes, hint: str = "") -> tuple[l
     except CardSearchError as exc:
         # Keep whatever was found before the failure; never crash the whole assessment.
         return matches, f"Automatic identification unavailable: {exc}"
-    if not matches and catalog_count():
+    if not matches and local_ready:
         try:
             for line in _ocr_candidates(front_data)[:10]:
                 local = catalog_candidates(line)
@@ -135,26 +153,101 @@ async def identify_card(front_data: bytes, hint: str = "") -> tuple[dict | None,
 # DECKFLOW_STABILIZE_2026 — catalog-first, strict number matching.
 _original_identify_card_candidates = identify_card_candidates
 
-async def identify_card_candidates(front_data: bytes, hint: str = "") -> tuple[list[dict], str]:
-    from app.catalog import candidates, count
-    import re
+def _print_queries(lines):
+    """Separate the title/HP header from the collector number in the footer."""
+    numbers = list(dict.fromkeys(re.sub(r"\s+", "", n) for line in lines
+                                for n in re.findall(r"\b\d{1,4}\s*/\s*\d{1,4}\b", line)))
+    titles = []
+    for line in lines:
+        header = re.search(r"^\s*(?:BASIC\s+)?([A-Za-z][A-Za-z0-9 .'-]{2,30}?)\s*(?:HP\s*\d{1,3}|\d{1,3}\s*HP)\b", line, re.I)
+        if header:
+            titles.append(header[1].strip())
+    titles = list(dict.fromkeys(titles))
+    return [f"{title} {number}" for title in titles[:2] for number in numbers[:2]]
+
+def _read_selected_name(region):
+    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+    gray = cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    return [line.strip() for line in pytesseract.image_to_string(gray, config="--psm 7").splitlines() if line.strip()]
+
+
+async def _recognize_print(front_data, already_cropped, name_region=None):
+    try:
+        lines = await run_in_threadpool(_ocr_candidates, front_data, already_cropped)
+    except (cv2.error, pytesseract.TesseractError, OSError):
+        return [], OCR_NO_MATCH
+    if name_region is not None:
+        try:
+            selected = await run_in_threadpool(_read_selected_name, name_region)
+        except (cv2.error, pytesseract.TesseractError, OSError):
+            selected = []
+        lines = selected + lines
+    queries = _print_queries(lines)
+    titles = []
+    for line in lines[:18]:
+        clean = re.sub(r"^\s*BASIC\s+", "", line, flags=re.I)
+        clean = re.split(r"\s+(?:HP\s*\d+|\d+\s*HP|\d+\b)", clean, maxsplit=1, flags=re.I)[0].strip()
+        if re.fullmatch(r"[A-Za-z][A-Za-z .'-]{2,30}", clean):
+            titles.append(clean)
+    titles = list(dict.fromkeys(titles))[:6]
+    numbers = list(dict.fromkeys(re.sub(r"\s+", "", n) for line in lines for n in re.findall(r"\b\d{1,4}\s*/\s*\d{1,4}\b", line)))[:2]
+    queries = queries or list(dict.fromkeys(f"{t} {n}" for t in titles[:3] for n in numbers))[:6]
+    verified = {}
+    for query in queries:
+        try:
+            rows = await run_in_threadpool(catalog_candidates, query)
+        except (OSError, sqlite3.Error):
+            rows = []
+        for row in rows:
+            if row.get("match_basis") == "exact_number":
+                verified[row["tcgdex_id"]] = row
+    if verified:
+        return list(verified.values()), "OCR title and collector number + local TCGdex"
+    if queries:
+        try:
+            groups = await asyncio.wait_for(asyncio.gather(*(live_candidates(q) for q in queries)), timeout=7)
+        except asyncio.TimeoutError:
+            groups = []
+        for rows in groups:
+            for row in rows:
+                if row.get("match_basis") == "exact_number":
+                    verified[row["tcgdex_id"]] = row
+        if verified:
+            return list(verified.values()), "OCR title and collector number + live TCGdex"
+    for line in titles:
+        try:
+            rows = await run_in_threadpool(catalog_candidates, line)
+        except (OSError, sqlite3.Error):
+            break
+        if rows:
+            return [{**row, "match_basis": "name"} for row in rows], "OCR text + local TCGdex; confirm printing"
+    try:
+        groups = await asyncio.wait_for(asyncio.gather(*(live_candidates(t) for t in titles[:3])), timeout=12)
+        for rows in groups:
+            if rows:
+                return rows[:6], "OCR name + live TCGdex; confirm printing"
+    except asyncio.TimeoutError:
+        pass
+    return [], OCR_NO_MATCH
+
+async def identify_card_candidates(front_data: bytes, hint: str = "", *, already_cropped=False, name_region=None) -> tuple[list[dict], str]:
     provided = hint.strip()
-    if provided:
-        matches = candidates(provided, limit=6)
+    # A number explicitly supplied by the user must never silently be replaced.
+    if re.search(r"\b\d{1,4}\s*/\s*\d{1,4}\b", provided):
+        try:
+            matches = await run_in_threadpool(catalog_candidates, provided, limit=6)
+        except (OSError, sqlite3.Error):
+            matches = []
         if matches:
             return matches, "Local TCGdex card catalog — confirm exact printing"
-        # A number explicitly supplied by the user must never silently be replaced.
-        if re.search(r"\b\d{1,4}\s*/\s*\d{1,4}\b", provided):
-            return [], "No exact local catalog match for supplied collector number; check set and catalog sync"
-    if count():
+        return await live_candidates(provided), "Live TCGdex collector lookup"
+    if provided:
         try:
-            for line in _ocr_candidates(front_data)[:12]:
-                found = candidates(line, limit=6)
-                if found:
-                    return found, "OCR + local TCGdex catalog — confirm printing"
-        except Exception:
-            pass
-    # Without an OCR match avoid a network search for arbitrary text.
-    if not has_api_key():
-        return [], "Local card not identified; scan again or enter its name and number"
-    return await _original_identify_card_candidates(front_data, hint)
+            matches = await run_in_threadpool(catalog_candidates, provided, limit=6)
+        except (OSError, sqlite3.Error):
+            matches = []
+        if matches:
+            return matches, "Local TCGdex catalog; confirm printing"
+    if provided:
+        return await live_candidates(provided), "Live TCGdex name lookup; confirm printing"
+    return await _recognize_print(front_data, already_cropped, name_region)

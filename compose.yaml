@@ -4,6 +4,7 @@ services:
     environment:
       - JUSTTCG_API_KEY=${JUSTTCG_API_KEY:-}
       - DECKFLOW_AI_ENABLED=${DECKFLOW_AI_ENABLED:-1}
+      - DECKFLOW_PUBLIC_URL=${DECKFLOW_PUBLIC_URL:-}
       - HF_HOME=/app/.cache/huggingface
     volumes:
       - ./catalog_data:/app/data

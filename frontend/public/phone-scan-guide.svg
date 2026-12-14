@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 630 218" role="img" aria-labelledby="title">
+  <title id="title">Start straight-on, move the phone to a shallow angle, then flip the card and repeat</title>
+  <rect width="630" height="218" rx="14" fill="#211d18"/>
+  <path d="M208 20v178m213-178v178" stroke="#514231"/>
+  <g fill="#f4ebdc" font-family="system-ui,sans-serif" font-size="17" text-anchor="middle">
+    <text x="105" y="31">1. Start straight-on</text><text x="315" y="31">2. Move the phone</text><text x="525" y="31">3. Flip and repeat</text>
+  </g>
+  <g fill="#30291f" stroke="#b8a38b" stroke-width="3">
+    <rect x="49" y="48" width="112" height="122" rx="12"/>
+    <path d="M264 62l96-14 5 116-107 6z"/>
+    <rect x="469" y="48" width="112" height="122" rx="12"/>
+  </g>
+  <g fill="#667054" stroke="#ffda7a" stroke-width="3">
+    <rect x="75" y="65" width="60" height="87" rx="4"/>
+    <path d="M287 80l48-10 5 76-54 5z"/>
+    <rect x="495" y="65" width="60" height="87" rx="4" fill="#485c74"/>
+  </g>
+  <path d="M86 131l15-28 11 14 11-12 7 26zM294 133l13-27 9 12 10-13 8 26z" fill="#b6bf8b"/>
+  <circle cx="525" cy="108" r="13" fill="#e8dbc5"/>
+  <path d="M512 108h26" stroke="#485c74" stroke-width="3"/>
+  <path d="M373 70q23 13 15 44m-5-9 5 9 9-5" fill="none" stroke="#ffda7a" stroke-width="3" stroke-linecap="round"/>
+  <g fill="#d9cab7" font-family="system-ui,sans-serif" font-size="14" text-anchor="middle">
+    <text x="105" y="198">All corners visible</text><text x="315" y="198">Tilt slowly</text><text x="525" y="198">Keep recording the back</text>
+  </g>
+</svg>

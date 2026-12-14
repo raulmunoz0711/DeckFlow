@@ -20,10 +20,11 @@ class GradeResult:
     notes: str
     scores: dict[str, int]
     centering_ratios: dict[str, float]
+    measurements: dict[str, float] | None = None
 
 
-def _damage_metrics(card: np.ndarray) -> tuple[float, float, float]:
-    """Return edge whitening, corner damage, and surface-line anomaly ratios.
+def _damage_metrics(card: np.ndarray) -> tuple[float, float]:
+    """Return edge whitening and corner damage ratios.
 
     These are deliberately conservative image heuristics for a classroom
     pre-grade. They work best with a tightly framed card on a dark background.
@@ -62,24 +63,90 @@ def _damage_metrics(card: np.ndarray) -> tuple[float, float, float]:
     corner_delta = np.array([abs(float(np.mean(c)) - float(np.mean(r))) for c, r in zip(corners, refs)])
     corner_damage = float(np.mean(np.clip((corner_delta - 8.0) / 55.0, 0.0, 1.0)))
 
-    # Long, unusually straight high-contrast marks can indicate a crease or a
-    # strong scratch. Ignore the printed border and only inspect the interior.
-    interior = gray[inner:-inner, inner:-inner]
-    edges = cv2.Canny(cv2.GaussianBlur(interior, (5, 5), 0), 80, 190)
-    lines = cv2.HoughLinesP(edges, 1, np.pi / 180, threshold=75,
-                            minLineLength=int(min(interior.shape) * .22), maxLineGap=10)
-    anomaly_length = 0.0
-    if lines is not None:
-        for line in lines[:40]:
-            x1, y1, x2, y2 = line[0]
-            length = float(np.hypot(x2 - x1, y2 - y1))
-            angle = abs(np.degrees(np.arctan2(y2 - y1, x2 - x1))) % 90
-            # Printed card layouts contain many horizontal/vertical rules; a
-            # diagonal line is more suspicious as physical damage.
-            if 12 < angle < 78:
-                anomaly_length += length
-    surface_anomaly = min(1.0, anomaly_length / (min(interior.shape) * 2.2))
-    return edge_whitening, corner_damage, surface_anomaly
+    return edge_whitening, corner_damage
+
+
+def _surface_evidence(card: np.ndarray, boundary_found: bool) -> tuple[float, int] | None:
+    """OpenCV ridge heuristic; returns deduction and candidate count, or unassessable.
+
+    A thin line must be consistently brighter/darker than *both* flanks.
+    This rejects ordinary one-sided artwork transitions and broad glare.
+    A printed line with the same optical appearance can still fool it.
+    """
+    if not boundary_found or min(card.shape[:2]) < 240:
+        return None
+    # Normalize spatial scale. Work inside the card so printed border rules,
+    # sleeves and crop artifacts don't create candidates at the outline.
+    scale = 480 / min(card.shape[:2])
+    resized = cv2.resize(card, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+    h, w = resized.shape[:2]
+    margin = round(min(h, w) * .075)
+    interior = resized[margin:-margin, margin:-margin]
+    gray = cv2.cvtColor(interior, cv2.COLOR_BGR2GRAY)
+    if (cv2.Laplacian(gray, cv2.CV_64F).var() < 23 or
+            np.mean(gray >= 249) > .15 or np.mean(gray < 18) > .40):
+        return None
+    gray = cv2.GaussianBlur(gray, (3, 3), .6)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13))
+    signal = np.maximum(cv2.morphologyEx(gray, cv2.MORPH_TOPHAT, kernel),
+                        cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, kernel))
+    mask = (signal >= 24).astype(np.uint8) * 255
+    span = min(gray.shape)
+    lines = cv2.HoughLinesP(mask, 1, np.pi / 360, threshold=52,
+                            minLineLength=round(span * .20), maxLineGap=12)
+    if lines is None:
+        return 0., 0
+    candidates = []
+    gray = gray.astype(np.float32)
+    chroma = interior.max(axis=2).astype(np.float32) - interior.min(axis=2)
+    for x1, y1, x2, y2 in lines[:, 0, :]:
+        start = np.array([x1, y1], dtype=np.float32)
+        end = np.array([x2, y2], dtype=np.float32)
+        direction = end - start
+        length = float(np.linalg.norm(direction))
+        angle = float(abs(np.degrees(np.arctan2(direction[1], direction[0]))) % 90)
+        # Printed layouts have long row/column separators. Prefer oblique
+        # defects over those known false positives, at the cost of recall.
+        if not (9 < angle < 81) or length < span * .20:
+            continue
+        normal = np.array([-direction[1], direction[0]], dtype=np.float32) / length
+        points = start + np.linspace(.08, .92, 60, dtype=np.float32)[:, None] * direction
+
+        def sample(img, offsets):
+            coords = points[None, :, :] + np.asarray(offsets, dtype=np.float32)[:, None, None] * normal
+            return cv2.remap(img, coords[:, :, 0], coords[:, :, 1], cv2.INTER_LINEAR,
+                             borderMode=cv2.BORDER_REPLICATE)
+
+        core = sample(gray, [-3, -2, -1, 0, 1, 2, 3])
+        left = sample(gray, [-14, -10, -8]).mean(axis=0)
+        right = sample(gray, [8, 10, 14]).mean(axis=0)
+        # A line that simply separates differently colored fields is artwork
+        # contrast, not thin displaced material. Don't count clipped glare.
+        comparable = np.abs(left - right) < 24
+        s = sample(chroma, [-3, -2, -1, 0, 1, 2, 3])
+        columns = np.arange(core.shape[1])
+        bright = (np.argmax(core, axis=0), columns)
+        dark = (np.argmin(core, axis=0), columns)
+        bright_ridge = core[bright] - np.maximum(left, right)
+        dark_ridge = np.minimum(left, right) - core[dark]
+        for ridge, color in ((bright_ridge, s[bright]), (dark_ridge, s[dark])):
+            supports = (ridge >= 26) & comparable & (color <= 46)
+            coverage = float(np.mean(supports))
+            if coverage >= .77 and all(np.mean(part) >= .60 for part in np.split(supports, 5)):
+                score = min(1.30, .40 + .95 * min(length / span, 1) * coverage)
+                candidates.append((score, start, end, normal))
+                break
+
+    # Hough tends to return a number of nearly overlapping lines for one mark.
+    unique = []
+    for score, start, end, normal in sorted(candidates, key=lambda row: row[0], reverse=True):
+        if any(abs(float(normal @ n)) > .98 and max(abs(float((a-start) @ normal)), abs(float((b-start) @ normal))) < 14
+               for _, a, b, n in unique):
+            continue
+        unique.append((score, start, end, normal))
+        if len(unique) == 3:
+            break
+    return min(2.8, sum(row[0] for row in unique)), len(unique)
 
 
 def _decode(data: bytes) -> np.ndarray:
@@ -95,8 +162,12 @@ def _decode(data: bytes) -> np.ndarray:
 
 
 def crop_preview(data: bytes, *, back: bool = False, auto_orient: bool = True) -> tuple[str, bool]:
-    """Return a perspective-corrected card-only JPEG data URL."""
-    card, found = _extract_card(_decode(data), back=back, auto_orient=auto_orient)
+    """Never display the center of an uncertain capture as the whole card."""
+    source = _decode(data)
+    card, found = _extract_card(source, back=back, auto_orient=auto_orient, original_pixels=True, strict_boundary=True)
+    if not found:
+        scale = min(1., 960/max(source.shape[:2]))
+        card = cv2.resize(source, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else source
     return encode_preview(card), found
 
 
@@ -174,12 +245,14 @@ def _upright_by_ocr(image: np.ndarray) -> np.ndarray:
     return max(rotations, key=_ocr_orientation_score)
 
 
-def _extract_card(image: np.ndarray, *, back: bool = False, auto_orient: bool = True) -> tuple[np.ndarray, bool]:
+def _extract_card(image: np.ndarray, *, back: bool = False, auto_orient: bool = True, boundary=None, original_pixels=False, strict_boundary=False) -> tuple[np.ndarray, bool]:
     height, width = image.shape[:2]
     scale = min(1.0, 1100 / max(height, width))
     work = cv2.resize(image, None, fx=scale, fy=scale) if scale < 1 else image.copy()
     gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
-    edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 45, 135)
+    low, high = (17, 55) if strict_boundary else (45, 135)
+    edges = cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), low, high)
+    distance = cv2.distanceTransform((edges == 0).astype(np.uint8), cv2.DIST_L2, 3) if strict_boundary else None
     edges = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8), iterations=2)
     contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     image_area = work.shape[0] * work.shape[1]
@@ -196,6 +269,21 @@ def _extract_card(image: np.ndarray, *, back: bool = False, auto_orient: bool = 
             # Rounded card corners sometimes create more than four contour points.
             polygon = cv2.boxPoints(cv2.minAreaRect(contour)).reshape(4, 1, 2)
         source = _order(polygon)
+        if strict_boundary:
+            h, w = gray.shape
+            margin = max(3, round(min(h,w)*.009))
+            if ((source < margin).any() or (source >= np.array([w-margin,h-margin])).any()):
+                continue
+            steps = np.linspace(.12,.88,28)[:,None]
+            tolerance = max(3., min(h,w)*.016)
+            for a,b in zip(source,np.roll(source,-1,axis=0)):
+                xy = np.rint(a+(b-a)*steps).astype(np.int32)
+                if np.mean(distance[xy[:,1],xy[:,0]] <= tolerance) < .65:
+                    break
+            else:
+                xy = None
+            if xy is not None:
+                continue
         side_a = np.linalg.norm(source[1] - source[0])
         side_b = np.linalg.norm(source[2] - source[1])
         short, long = sorted((side_a, side_b))
@@ -214,8 +302,12 @@ def _extract_card(image: np.ndarray, *, back: bool = False, auto_orient: bool = 
         # Rotate landscape point ordering into portrait orientation when necessary.
         if np.linalg.norm(source[1] - source[0]) > np.linalg.norm(source[2] - source[1]):
             source = np.roll(source, -1, axis=0)
+        if boundary is not None:
+            boundary.extend((float(x)/work.shape[1], float(y)/work.shape[0]) for x,y in source)
         target = np.array([[0, 0], [599, 0], [599, 839], [0, 839]], dtype="float32")
-        warped = cv2.warpPerspective(work, cv2.getPerspectiveTransform(source, target), (600, 840))
+        if original_pixels:
+            source = source * np.array([width/work.shape[1], height/work.shape[0]], dtype=np.float32)
+        warped = cv2.warpPerspective(image if original_pixels else work, cv2.getPerspectiveTransform(source, target), (600, 840))
         return (orient_card(warped, back=back) if auto_orient else warped), True
 
     # If edge detection is uncertain, use the same centered 2.5 x 3.5 region
@@ -294,7 +386,7 @@ def _load_clip():
 
 
 def _clip_back_condition(back):
-    if os.getenv("DECKFLOW_AI_ENABLED", "0") != "1":
+    if os.getenv("DECKFLOW_CLIP_CONDITION_DIAGNOSTIC", "0") != "1":
         return None
     try:
         import torch
@@ -329,30 +421,22 @@ def analyze_crops(front: np.ndarray, back: np.ndarray, front_found: bool, back_f
     glare = max(float(np.mean(front_gray > 248)), float(np.mean(back_gray > 248)))
     darkness = max(float(np.mean(front_gray < 18)), float(np.mean(back_gray < 18)))
 
-    front_edge, front_corner, front_surface = _damage_metrics(front)
-    back_edge, back_corner, back_surface = _damage_metrics(back)
+    front_edge, front_corner = _damage_metrics(front)
+    back_edge, back_corner = _damage_metrics(back)
     whitening = max(front_edge, back_edge)
     corner_damage = max(front_corner, back_corner)
-    surface_anomaly = max(front_surface, back_surface)
+    surface_views = (_surface_evidence(front, front_found), _surface_evidence(back, back_found))
+    surface_penalty = max((view[0] for view in surface_views if view is not None), default=0.)
+    surface_evaluable = all(view is not None for view in surface_views)
 
     # Front artwork (especially full-art cards) is not a consistent centering border.
     # Back centering is a more stable basis for a conservative provisional score.
     centering_penalty = max(0.0, (db - 4.0) * .08)
     edge_penalty = min(3.0, whitening * 9.0)
     corner_penalty = min(2.0, corner_damage * 3.2)
-    # Ordinary card artwork and holo patterns contain diagonal lines. A single
-    # front/back photograph cannot reliably separate those from real scratches.
-    # A strong line signal on both sides can affect the provisional grade,
-    # but the signals are not spatially matched or verified scratches.
-    correlated_lines = min(front_surface, back_surface)
-    surface_penalty = min(0.8, glare * 3.0 + darkness * 1.0) + max(0.0, correlated_lines - 0.45) * 5.0
-    focus_penalty = min(1.8, max(0.0, 110.0 - sharpness) / 65.0)
-    baseline = max(1.0, min(10.0, 10.0 - centering_penalty - edge_penalty - corner_penalty - surface_penalty - focus_penalty))
+    # Blur, glare and darkness affect confidence, not the card's condition.
+    baseline = max(1.0, min(10.0, 10.0 - centering_penalty - edge_penalty - corner_penalty - surface_penalty))
     clip_signal = _clip_back_condition(back)
-    # CLIP is not trained for card grading. Limit its influence to at most one point.
-    if clip_signal:
-        ai_target, ai_label, ai_similarity = clip_signal
-        baseline += max(-1.0, min(1.0, (ai_target - baseline) * 0.25))
     grade = round(max(1.0, min(10.0, baseline)) * 2) / 2
 
     centering_severity = "none" if (df + db) / 2 < 5 else "low" if (df + db) / 2 < 10 else "medium"
@@ -360,20 +444,43 @@ def analyze_crops(front: np.ndarray, back: np.ndarray, front_found: bool, back_f
     corner_severity = "none" if corner_damage < .08 else "low" if corner_damage < .25 else "medium" if corner_damage < .5 else "high"
     surface_severity = (
         "high" if surface_penalty >= 2 else "medium" if surface_penalty >= 1
-        else "low" if surface_penalty >= .25 else "none"
+        else "low" if surface_penalty >= .25 or not surface_evaluable else "none"
     )
+    surface_summary = []
+    for side, view in zip(("Front", "Back"), surface_views):
+        if view is None:
+            summary = "unassessable — retake with sharp focus and even light"
+        elif view[1]:
+            summary = f"{view[1]} possible scratch/crease signal(s)"
+        else:
+            summary = "no strong scratch signal detected"
+        surface_summary.append(f"{side}: {summary}")
+    surface_summary = "; ".join(surface_summary) + f". Estimated deduction {surface_penalty:.2f}; image signals are not verified damage."
     focus_severity = "none" if sharpness >= 110 else "low" if sharpness >= 55 else "medium"
     defects = [
         {"category": "Centering", "result": f"Front {hf:.0f}/{100-hf:.0f} horizontal; back {hb:.0f}/{100-hb:.0f}", "severity": centering_severity},
         {"category": "Corners", "result": f"Possible corner damage score: {corner_damage * 100:.0f}%", "severity": corner_severity},
         {"category": "Edges", "result": f"Possible whitening score: {whitening * 100:.1f}%", "severity": edge_severity},
-        {"category": "Surface", "result": f"Provisional grade deduction: {surface_penalty:.2f} points from glare, darkness, and line signals present on both sides. Artwork/line signal {surface_anomaly * 100:.0f}%; glare {glare * 100:.1f}%. These signals are not verified damage.", "severity": surface_severity},
+        {"category": "Surface", "result": surface_summary, "severity": surface_severity},
         {"category": "Photo quality", "result": f"Focus score {sharpness:.0f}", "severity": focus_severity},
     ]
+    # Look for dark background connected to an edge and extending into the
+    # rectified card. This is a retake cue, never a tear diagnosis or deduction.
+    for side, gray in (("Front", front_gray), ("Back", back_gray)):
+        inset = np.zeros_like(gray)
+        h, w = gray.shape
+        dark = (gray < 28).astype(np.uint8)
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(dark)
+        border = np.unique(np.concatenate((labels[0, w//8:-w//8], labels[-1, w//8:-w//8],
+                                           labels[h//8:-h//8, 0], labels[h//8:-h//8, -1])))
+        inset[h//30:-h//30, w//30:-w//30] = 1
+        if any(25 <= stats[i, cv2.CC_STAT_AREA] <= w*h*.035 and
+               np.count_nonzero(inset & (labels == i)) >= 35 for i in border if i):
+            defects.append({"category":"Possible edge break", "severity":"medium",
+                            "result":f"{side}: possible tear, missing edge, or shadow. Keep the card flat and upload an angled video; don't bend a damaged card."})
     if clip_signal:
-        defects[-1]["result"] += f" | Experimental CLIP: {ai_label} (relative text match {ai_similarity:.0%}, not grading confidence)"
-    else:
-        defects[-1]["result"] += " | AI disabled or unavailable"
+        _, ai_label, ai_similarity = clip_signal
+        defects[4]["result"] += f" | Experimental CLIP: {ai_label} (relative text match {ai_similarity:.0%}, not grading confidence)"
     quality = min(1.0, sharpness / 180.0) * (1 - min(.6, glare + darkness))
     # Confidence is only acquisition quality, not probability of PSA agreement.
     confidence = max(.25, min(.72, .30 + quality * .25 + .08 * int(front_found) + .08 * int(back_found)))
@@ -384,4 +491,7 @@ def analyze_crops(front: np.ndarray, back: np.ndarray, front_found: bool, back_f
         "Corners": round(100 * (1 - min(1, corner_damage))),
         "Edges": round(100 * (1 - min(1, whitening))),
     }
-    return GradeResult(grade, round(confidence, 2), f"{hf:.0f}/{100-hf:.0f} front, {hb:.0f}/{100-hb:.0f} back", defects, _condition(grade, scores["Photo quality"]), note, scores, {"front_lr": hf, "front_tb": vf, "back_lr": hb, "back_tb": vb})
+    measurements = {"focus_variance": round(float(sharpness), 1), "highlight_pixels_pct": round(glare*100, 1),
+                    "edge_whitening_signal_pct": round(whitening*100, 1), "corner_wear_signal_pct": round(corner_damage*100, 1),
+                    "surface_scratch_penalty": round(surface_penalty, 3), "surface_evaluable": float(surface_evaluable)}
+    return GradeResult(grade, round(confidence, 2), f"{hf:.0f}/{100-hf:.0f} front, {hb:.0f}/{100-hb:.0f} back", defects, _condition(grade, scores["Photo quality"]), note, scores, {"front_lr": hf, "front_tb": vf, "back_lr": hb, "back_tb": vb}, measurements)

@@ -133,7 +133,7 @@ async def search_card(query: str) -> dict | None:
 
 
 async def get_prices(profile: dict, estimated_grade: float) -> tuple[float, float, str]:
-    """Returns (raw USD market estimate, graded price unavailable, source)."""
+    """Returns a raw USD quote, an explicitly modeled graded estimate, and source."""
     language, card_id = _local_id(profile)
     if not card_id:
         return 0.0, 0.0, "Select an exact TCGdex printing to retrieve a market price"
@@ -141,7 +141,7 @@ async def get_prices(profile: dict, estimated_grade: float) -> tuple[float, floa
     try:
         with _cache() as db:
             cached = db.execute("SELECT usd,variant,fetched_at,source FROM market_prices WHERE card_id=?", (key,)).fetchone()
-        if cached and int(time.time()) - cached[2] < TTL_SECONDS:
+        if cached and int(time.time()) - cached[2] < (TTL_SECONDS if cached[0] is not None else 15 * 60):
             if cached[0] is not None:
                 # return float(cached[0]), 0.0, f"Cached TCGdex / TCGplayer USD {cached[1]} market quote (not PSA graded)"
                 raw = float(cached[0])
@@ -153,7 +153,7 @@ async def get_prices(profile: dict, estimated_grade: float) -> tuple[float, floa
                     "+ DeckFlow rough graded-value model (not a verified sale)",
                 )
             return 0.0, 0.0, cached[3]
-    except sqlite3.Error:
+    except (OSError, sqlite3.Error):
         cached = None
     try:
         url = f"{BASE}/{language}/cards/{quote(card_id, safe='')}"
@@ -166,6 +166,12 @@ async def get_prices(profile: dict, estimated_grade: float) -> tuple[float, floa
         if not isinstance(card, dict) or card.get("id") != card_id:
             raise CardSearchError("TCGdex returned an unexpected card")
         price, variant = _choose_usd(card.get("pricing") or {})
+        if price is None and cached and cached[0] is not None:
+            raw = float(cached[0])
+            return raw, _rough_graded_price(raw, estimated_grade), (
+                f"Older cached TCGdex USD quote ({cached[1]}); live quote missing. "
+                "Graded value is modeled, not a verified sale."
+            )
         # source = (f"TCGdex / TCGplayer USD {variant} market price; graded price unavailable"
         #           if price is not None else
         #           "TCGdex has no USD market quote for this printing; graded price unavailable")
@@ -181,13 +187,13 @@ async def get_prices(profile: dict, estimated_grade: float) -> tuple[float, floa
                 db.execute("INSERT OR REPLACE INTO market_prices VALUES (?,?,?,?,?)",
                            (key, price, variant, int(time.time()), source))
                 db.commit()
-        except sqlite3.Error:
+        except (OSError, sqlite3.Error):
             pass
         # return price or 0.0, 0.0, source
         raw = price or 0.0
         graded = _rough_graded_price(raw, estimated_grade)
         return raw, graded, source
-    except (httpx.HTTPError, ValueError, TypeError, CardSearchError) as e:
+    except (httpx.HTTPError, ImportError, OSError, ValueError, TypeError, CardSearchError) as e:
         if cached and cached[0] is not None:
             # return float(cached[0]), 0.0, f"Older cached TCGdex USD price (source temporarily unavailable; last fetched {cached[2]})"
             raw = float(cached[0])

@@ -37,23 +37,26 @@ def test_assessment_identity_and_price_flow(sample_catalog, monkeypatch):
     image = np.full((840, 600, 3), 80, dtype=np.uint8)
     _, encoded = cv2.imencode('.jpg', image)
     img = encoded.tobytes()
-    monkeypatch.setattr(service, 'analyze_card', lambda a,b: SimpleNamespace(
+    monkeypatch.setattr(service, 'analyze_crops', lambda *args: SimpleNamespace(
         grade=7.5, condition='Experimental', confidence=.45,
-        centering='50/50', defects=[], notes='Unvalidated image analysis'))
-    monkeypatch.setattr(service,'crop_preview', lambda b: ('data:image/jpeg;base64,AA==',True))
+        centering='50/50', defects=[], notes='Unvalidated image analysis',
+        scores={"Photo quality": 80}, centering_ratios={"front_lr": 50}))
+    monkeypatch.setattr(service, '_extract_card', lambda image, **options: (image, True))
+    _, back_encoded = cv2.imencode('.jpg', np.full_like(image, 100))
     async def fake_price(profile, grade):
         assert profile['tcgdex_id']=='en:swsh12.5-018'
         return 7.38,0.0,'Mocked TCGdex test USD market price'
     monkeypatch.setattr(service,'get_prices',fake_price)
     client=TestClient(app)
     response=client.post('/api/assessments',files={
-        'front':('a.jpg',img,'image/jpeg'), 'back':('b.jpg',img,'image/jpeg')},
+        'front':('a.jpg',img,'image/jpeg'), 'back':('b.jpg',back_encoded.tobytes(),'image/jpeg')},
         data={'card_id':'charizard-ex-223','card_hint':'Charizard V 018/159', 'set_hint':'Crown Zenith'})
     assert response.status_code==200, response.text
     report=response.json()
     assert report['card_name']=='Charizard V'
     assert report['set_name']=='Crown Zenith'
     assert report['raw_market_price']==7.38
+    assert report['scores']['Photo quality']==80
     assert report['card_candidates'][0]['tcgdex_id']=='en:swsh12.5-018'
 
 

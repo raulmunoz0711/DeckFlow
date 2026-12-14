@@ -1,0 +1,10 @@
+services:
+  tls-gateway:
+    image: nginx:1.27-alpine
+    ports:
+      - "${DECKFLOW_LAN_IP:?Run bash setup-phone-https.sh}:5443:8443"
+    volumes:
+      - ./gateway/lan-https.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./.deckflow-tls/server:/etc/nginx/deckflow-tls:ro
+    depends_on:
+      - gateway

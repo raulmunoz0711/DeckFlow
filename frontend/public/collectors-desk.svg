@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 250">
+  <defs>
+    <pattern id="paper" width="7" height="7" patternUnits="userSpaceOnUse">
+      <path d="M1 2h1m3 3h1" stroke="#f2c986" stroke-opacity=".16"/>
+    </pattern>
+  </defs>
+  <rect width="500" height="250" fill="#2b261f"/>
+  <path d="M0 176l500-27v101H0Z" fill="#604332"/>
+  <path d="M0 201l500-23M0 229l500-30M96 244l351-23" stroke="#89614a" stroke-width="2" opacity=".65"/>
+  <path d="M199 77l-70 139 308-22L256 65Z" fill="#f0b65c" opacity=".23"/>
+  <path d="M56 206h93l-12-10H69Zm49-10V80l93-30" fill="none" stroke="#181611" stroke-width="9" stroke-linejoin="round"/>
+  <path d="M105 195V81l95-30" fill="none" stroke="#ad8b50" stroke-width="4"/>
+  <path d="M177 81l88-22-22-26-43 7Z" fill="#b68c45" stroke="#1a1713" stroke-width="3"/>
+  <path d="M179 81l86-22-9 8-70 18Z" fill="#f5cf83"/>
+  <g transform="translate(241 112) rotate(12)">
+    <rect x="9" y="7" width="69" height="104" rx="7" fill="#211d16" opacity=".55"/>
+    <rect width="69" height="104" rx="6" fill="#e0c894" stroke="#201a15" stroke-width="3"/>
+    <rect x="7" y="15" width="55" height="56" fill="#51624c"/>
+    <circle cx="48" cy="29" r="9" fill="#f1cb74"/>
+    <path d="M8 64l16-27 12 14 8-6 17 19Z" fill="#a8ad77"/>
+    <path d="M11 8h26M10 80h45M10 87h35M10 93h27" stroke="#685738" stroke-width="2"/>
+  </g>
+  <g transform="translate(382 162) rotate(-14)">
+    <path d="M-4 23v44" stroke="#251d18" stroke-width="15" stroke-linecap="round"/>
+    <path d="M-4 27v36" stroke="#8e6042" stroke-width="8" stroke-linecap="round"/>
+    <circle r="26" fill="#a1a889" fill-opacity=".43" stroke="#201b16" stroke-width="8"/>
+    <circle r="24" fill="none" stroke="#c1a36c" stroke-width="3"/>
+    <path d="M-15-7q6-13 20-11" fill="none" stroke="#e9d9a9" stroke-width="3" stroke-linecap="round"/>
+  </g>
+  <path d="M425 81l49 8-14 63-49-9Z" fill="#293b33" stroke="#857a61" stroke-width="2"/>
+  <path d="M433 72l49 8-14 63-49-9Z" fill="#6e795e" stroke="#201d16" stroke-width="3"/>
+  <path d="M437 82l35 6-10 44-34-6Z" fill="none" stroke="#a7a27c"/>
+  <rect width="500" height="250" fill="url(#paper)"/>
+</svg>

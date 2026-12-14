@@ -529,8 +529,9 @@ function DesktopApp() {
   const [phoneSession, setPhoneSession] = useState(null);
   const lastPhoneUpload = useRef(0);
   const lastPhoneVideo = useRef(0);
-  const qrStarting = useRef(false);
-  const [publicUrl, setPublicUrl] = useState("");
+  const [phoneLinkStatus, setPhoneLinkStatus] = useState("Connecting to Cloudflare…");
+  const [phoneLinkReady, setPhoneLinkReady] = useState(false);
+  const [qrRetry, setQrRetry] = useState(0);
   const samples = sampleCards[cardId] || sampleCards["charizard-ex-223"];
   function selectDemo(card) {
     setCardId(card.id);
@@ -544,36 +545,61 @@ function DesktopApp() {
   useEffect(() => { if (result) setStage("result"); }, [result]);
   useEffect(() => { pageRef.current?.scrollTo({y:0,animated:false}); }, [stage]);
   useEffect(() => {
-    if (Platform.OS !== "web" || phoneSession || qrStarting.current) return;
-    let stopped = false;
+    if (Platform.OS !== "web") return;
+    let stopped = false, timer, controller;
+    const sessionId = phoneSession?.session_id;
+    const sessionBase = phoneSession?.upload_url?.split("/?mobile_session=")[0];
+    let failures = 0;
     const discover = async () => {
+      controller = new AbortController();
+      const deadline = setTimeout(() => controller.abort(), 8000);
       try {
-        const response = await fetch(`${API_URL}/api/public-url`);
-        if (!response.ok) return;
+        const response = await fetch(`${API_URL}/api/public-url`, {signal:controller.signal, cache:"no-store"});
         const body = await response.json();
-        if (!stopped && body.url) {
-          setPublicUrl(body.url);
-          qrStarting.current = true;
-          await createPhoneSession(body.url);
+        if (!response.ok || !body.url) throw new Error(body.detail || "Phone link unavailable.");
+        if (stopped) return;
+        const base = body.url.replace(/\/+$/, "");
+        if (!sessionId || base !== sessionBase) {
+          const next = await createPhoneSession(base, controller.signal);
+          if (stopped) return;
+          lastPhoneUpload.current = 0;
+          lastPhoneVideo.current = 0;
+          setPhoneSession(next);
         }
-      } catch {}
+        failures = 0;
+        setPhoneLinkReady(true);
+        setPhoneLinkStatus("Phone link active");
+      } catch (e) {
+        if (stopped) return;
+        failures += 1;
+        setPhoneLinkReady(false);
+        setPhoneLinkStatus(sessionId ? "Reconnecting — your QR may be temporarily offline." : failures < 2 ? "Connecting to Cloudflare…" : "Cloudflare is unavailable or rate-limited. Retrying automatically.");
+      } finally {
+        clearTimeout(deadline);
+        if (!stopped) timer = setTimeout(discover, failures ? Math.min(30000, 5000 * failures) : 10000);
+      }
     };
     discover();
-    const timer = setInterval(discover, 2000);
-    return () => { stopped = true; clearInterval(timer); };
-  }, [phoneSession]);
+    return () => { stopped = true; clearTimeout(timer); controller?.abort(); };
+  }, [phoneSession?.session_id, phoneSession?.upload_url, qrRetry]);
   useEffect(() => {
     if (!phoneSession?.session_id) return;
+    let stopped = false, pending = false;
     const timer = setInterval(async () => {
+      if (pending || stopped) return;
+      pending = true;
       try {
         const response = await fetch(`${API_URL}/api/mobile-sessions/${phoneSession.session_id}`);
+        if (stopped) return;
         if (response.status === 404) {
-          qrStarting.current = false;
+          setPhoneLinkReady(false);
           setPhoneSession(null);
           return;
         }
         if (!response.ok) return;
-        const status = await response.json(); setPhoneSession(old => ({...old,...status,qr_data_url:status.qr_data_url || old?.qr_data_url}));
+        const status = await response.json();
+        if (stopped) return;
+        setPhoneSession(old => old?.session_id === status.session_id ? {...old,...status,qr_data_url:status.qr_data_url || old.qr_data_url} : old);
         if ((status.upload_count || 0) > lastPhoneUpload.current) {
           lastPhoneUpload.current = status.upload_count;
           await receivePhonePhotos(phoneSession.session_id);
@@ -586,9 +612,9 @@ function DesktopApp() {
             setError(""); setResult(report);
           }
         }
-      } catch {}
+      } catch {} finally { pending = false; }
     }, 1500);
-    return () => clearInterval(timer);
+    return () => { stopped = true; clearInterval(timer); };
   }, [phoneSession?.session_id]);
   async function refreshHistory() { try { const r = await fetch(`${API_URL}/api/assessments`); if (r.ok) setHistory(await r.json()); } catch {} }
   async function appendPhoto(form, key, photo, sample) {
@@ -616,17 +642,10 @@ function DesktopApp() {
       setError(e.message || "Could not clip the card image.");
     }
   }
-  async function createPhoneSession(baseUrl = publicUrl) {
-    setError("");
-    try {
-      if (!baseUrl) throw new Error("The secure phone link is still starting.");
-      const form = new FormData(); form.append("public_base_url", baseUrl);
-      const response = await fetch(`${API_URL}/api/mobile-sessions`, {method:"POST",body:form});
-      const body = await response.json(); if (!response.ok) throw new Error(body.detail || "Could not create QR session.");
-      lastPhoneUpload.current = 0;
-      lastPhoneVideo.current = 0;
-      setPhoneSession(body);
-    } catch (e) { qrStarting.current = false; setError(e.message); }
+  async function createPhoneSession(baseUrl, signal) {
+    const form = new FormData(); form.append("public_base_url", baseUrl);
+    const response = await fetch(`${API_URL}/api/mobile-sessions`, {method:"POST",body:form,signal});
+    return await apiResult(response, "Could not create QR session");
   }
   async function receivePhonePhotos(sessionId) {
     const [frontResponse, backResponse] = await Promise.all([fetch(`${API_URL}/api/mobile-sessions/${sessionId}/image/front`), fetch(`${API_URL}/api/mobile-sessions/${sessionId}/image/back`)]);
@@ -726,7 +745,7 @@ function DesktopApp() {
           <Button onPress={() => analyze(false)} disabled={loading || !photos.Front || !photos.Back || photos.Front.scanning || photos.Back.scanning || photos.Front.boundaryDetected === false || photos.Back.boundaryDetected === false}>Identify and grade</Button>
         </View>
         {scanMode === "phone" ?
-        <View style={s.phoneBox}><Text style={s.phoneTitle}>Use your phone camera</Text><Text style={s.small}>Scan once, then keep this page open. Capture the front and back, adjust the card corners, then send the report from your phone.</Text>{phoneSession ? <View style={s.qrRow}><Image source={{uri:phoneSession.qr_data_url}} style={s.qrImage} /><View style={{flex:1}}><Text style={s.phoneState}>{phoneSession.upload_count ? `✓ ${phoneSession.upload_count} card${phoneSession.upload_count === 1 ? "" : "s"} received · ready for another` : "● Ready for your first card"}</Text><Text style={s.small}>Phone link active</Text></View></View> : <View style={s.qrLoading}><ActivityIndicator color="#72f5ea" /><Text style={s.small}>Waiting for phone link…</Text></View>}</View>
+        <View style={s.phoneBox}><Text style={s.phoneTitle}>Use your phone camera</Text><Text style={s.small}>Scan once, then keep this page open. Capture the front and back, adjust the card corners, then send the report from your phone.</Text>{phoneSession ? <View style={s.qrRow}><Image source={{uri:phoneSession.qr_data_url}} style={s.qrImage} /><View style={{flex:1}}><Text style={s.phoneState}>{phoneSession.upload_count ? `✓ ${phoneSession.upload_count} card${phoneSession.upload_count === 1 ? "" : "s"} received · ready for another` : "● Ready for your first card"}</Text><Text style={s.small}>{phoneLinkStatus}</Text><Text selectable style={s.small}>{phoneSession.upload_url}</Text></View></View> : <View style={s.qrLoading}><ActivityIndicator color="#72f5ea" /><Text style={s.small}>{phoneLinkStatus}</Text></View>}{!phoneLinkReady ? <Button secondary onPress={() => {setPhoneLinkStatus("Checking Cloudflare…");setQrRetry(n => n + 1);}}>Check connection again</Button> : null}</View>
  : null}
         {scanMode === "3d" ? <ConstructionPanel /> : null}
         {scanMode === "sample" ? <View style={s.demoPanel}><Text style={s.blockTitle}>Choose a sample to analyze</Text><View style={s.demoChoices}>{demoCards.map(card => <Pressable key={card.id} accessibilityRole="button" accessibilityState={{selected:cardId===card.id}} onPress={() => selectDemo(card)} style={[s.demoChoice,cardId===card.id && s.demoSelected]}><Image source={{uri:sampleCards[card.id].Front}} resizeMode="contain" style={s.demoCardImage}/><Text style={s.choiceTitle}>{card.title}</Text><Text style={s.small}>{card.set} · {card.number}</Text></Pressable>)}</View><Button onPress={() => analyze(true)}>Analyze sample</Button></View> : null}

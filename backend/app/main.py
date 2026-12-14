@@ -269,14 +269,16 @@ async def public_url() -> dict[str, str]:
         return {"url": configured}
     try:
         async with httpx.AsyncClient(timeout=2.0, trust_env=False) as client:
+            ready = await client.get("http://cloudflared:2000/ready")
+            ready.raise_for_status()
             response = await client.get("http://cloudflared:2000/quicktunnel")
             response.raise_for_status()
-            hostname = response.json().get("hostname", "").strip()
-        if hostname:
+            hostname = response.json().get("hostname", "").strip().lower()
+        if re.fullmatch(r"[a-z0-9-]+\.trycloudflare\.com", hostname):
             return {"url": f"https://{hostname}"}
-    except (httpx.HTTPError, ValueError, TypeError):
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
         pass
-    raise HTTPException(status_code=503, detail="The secure phone link is still starting.")
+    raise HTTPException(status_code=503, detail="Cloudflare is connecting or retrying. If it is rate-limited, recovery can take several minutes.", headers={"Retry-After": "10"})
 
 
 @app.get("/api/catalog-status")
